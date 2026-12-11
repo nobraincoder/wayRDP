@@ -5,6 +5,7 @@
 #include <QImage>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QTimeZone>
 #include <atomic>
 #include <cstring>
 #include <linux/input-event-codes.h>
@@ -106,7 +107,7 @@ private slots:
         QVector<char16_t> utf16Pass(unicodePass.length());
         memcpy(utf16Pass.data(), unicodePass.utf16(),
                static_cast<size_t>(unicodePass.length()) * sizeof(char16_t));
-        QVERIFY(NTOWFv1W(reinterpret_cast<LPCWSTR>(utf16Pass.constData()),
+        QVERIFY(NTOWFv1W(reinterpret_cast<LPWSTR>(utf16Pass.data()),
                          static_cast<UINT32>(utf16Pass.size() * sizeof(char16_t)), expectedHash));
         QString expectedHex;
         for (int i = 0; i < 16; ++i) {
