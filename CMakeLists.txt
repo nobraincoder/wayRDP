@@ -144,4 +144,5 @@ if(BUILD_TESTING)
         Qt6::Test
     )
     add_test(NAME wayrdp_unit_tests COMMAND test_wayrdp)
+    set_tests_properties(wayrdp_unit_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

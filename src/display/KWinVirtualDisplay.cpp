@@ -559,15 +559,21 @@ static QProcessEnvironment getKScreenEnvironment()
         }
         env.insert("XDG_RUNTIME_DIR", runtimeDir);
     }
-    if (!env.contains("WAYLAND_DISPLAY")) {
-        QString runtimeDir = env.value("XDG_RUNTIME_DIR");
+    QString runtimeDir = env.value("XDG_RUNTIME_DIR");
+    QString currentWayland = env.value("WAYLAND_DISPLAY");
+    bool waylandValid = !currentWayland.isEmpty() &&
+                        (QFile::exists(currentWayland) || QFile::exists(runtimeDir + "/" + currentWayland));
+    if (!waylandValid) {
         if (QFile::exists(runtimeDir + "/wayland-0")) {
             env.insert("WAYLAND_DISPLAY", "wayland-0");
         } else {
             QDir dir(runtimeDir);
-            QStringList sockets = dir.entryList(QStringList() << "wayland-*", QDir::System | QDir::Files);
-            if (!sockets.isEmpty()) {
-                env.insert("WAYLAND_DISPLAY", sockets.first());
+            QStringList sockets = dir.entryList(QStringList() << "wayland-*", QDir::System);
+            for (const QString &sock : sockets) {
+                if (!sock.endsWith(".lock")) {
+                    env.insert("WAYLAND_DISPLAY", sock);
+                    break;
+                }
             }
         }
     }
