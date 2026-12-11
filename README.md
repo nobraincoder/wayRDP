@@ -60,39 +60,42 @@ While official KDE KRdp provides screen-sharing and mirroring of physical monito
 ```bash
 sudo pacman -S --needed \
     base-devel cmake extra-cmake-modules pkgconf \
-    qt6-base qt6-multimedia kguiaddons kpipewire \
+    qt6-base kguiaddons kpipewire \
     freerdp libxkbcommon libei pam openssl \
-    libpulse libkscreen libva libva-utils
+    libpulse libkscreen libva libva-utils ffmpeg
 ```
 
 #### 2. Fedora 40 / 41+ (Verified Compilation)
 ```bash
 sudo dnf install \
     cmake extra-cmake-modules gcc-c++ pkgconfig \
-    qt6-qtbase-devel qt6-qtmultimedia-devel kf6-kguiaddons-devel \
+    qt6-qtbase-devel kf6-kguiaddons-devel \
     kpipewire-devel freerdp-devel libwinpr-devel libxkbcommon-devel \
     libei-devel pam-devel openssl-devel openssl pulseaudio-libs-devel \
-    libkscreen-devel libkscreen libva-devel pulseaudio-utils
+    libkscreen-devel libkscreen libva-devel pulseaudio-utils \
+    libavcodec-free-devel libavutil-free-devel
 ```
 
 #### 3. Debian 13 (Trixie) / Ubuntu 24.10+ (Verified Compilation)
 ```bash
 sudo apt-get install \
     build-essential cmake extra-cmake-modules pkg-config \
-    qt6-base-dev qt6-multimedia-dev libkf6guiaddons-dev \
+    qt6-base-dev libkf6guiaddons-dev \
     libkpipewire-dev freerdp3-dev libwinpr3-dev \
     libxkbcommon-dev libei-dev libpam0g-dev \
-    libssl-dev openssl libpulse-dev libkscreen-dev libkscreen-bin va-driver-all pulseaudio-utils
+    libssl-dev openssl libpulse-dev libkscreen-dev libkscreen-bin \
+    libavcodec-dev libavutil-dev va-driver-all pulseaudio-utils
 ```
 
-#### 4. openSUSE Tumbleweed & Slowroll (Package Reference)
+#### 4. openSUSE Tumbleweed & Slowroll (Verified Compilation)
 ```bash
 sudo zypper install \
-    cmake extra-cmake-modules gcc-c++ pkg-config \
-    qt6-base-devel qt6-multimedia-devel kf6-kguiaddons-devel \
-    libkpipewire-devel freerdp-devel libwinpr3-devel \
+    cmake kf6-extra-cmake-modules gcc-c++ pkgconf-pkg-config \
+    qt6-base-devel kf6-kguiaddons-devel \
+    kpipewire6-devel freerdp-devel winpr-devel \
     libxkbcommon-devel libei-devel pam-devel libopenssl-devel \
-    openssl libpulse-devel libkscreen6-devel libkscreen6-plugin pulseaudio-utils
+    openssl libpulse-devel libkscreen6-devel libkscreen6-plugin \
+    pulseaudio-utils 'pkgconfig(libavcodec)' 'pkgconfig(libavutil)'
 ```
 
 </details>
