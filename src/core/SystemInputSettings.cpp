@@ -8,6 +8,7 @@
 #include <QDBusReply>
 #include <QDebug>
 #include <QStandardPaths>
+#include <QVariantMap>
 #include <linux/input-event-codes.h>
 
 static QString getKdeConfigDirectory()
@@ -101,27 +102,25 @@ void SystemInputSettings::queryKWinDBus()
         QDBusInterface dev("org.kde.KWin", "/org/kde/KWin/InputDevice/" + sysName, "org.freedesktop.DBus.Properties", QDBusConnection::sessionBus());
         if (!dev.isValid()) continue;
 
-        QDBusReply<QVariant> tpReply = dev.call("Get", "org.kde.KWin.InputDevice", "touchpad");
-        bool isTouchpad = (tpReply.isValid() && tpReply.value().toBool());
+        QDBusReply<QVariantMap> propsReply = dev.call("GetAll", "org.kde.KWin.InputDevice");
+        if (!propsReply.isValid()) continue;
 
-        QDBusReply<QVariant> ptrReply = dev.call("Get", "org.kde.KWin.InputDevice", "pointer");
-        bool isPointer = (ptrReply.isValid() && ptrReply.value().toBool());
+        const QVariantMap props = propsReply.value();
+        const bool isTouchpad = props.value(QStringLiteral("touchpad")).toBool();
+        const bool isPointer = props.value(QStringLiteral("pointer")).toBool();
 
         if (isTouchpad || (!foundTouchpad && isPointer)) {
-            QDBusReply<QVariant> nsReply = dev.call("Get", "org.kde.KWin.InputDevice", "naturalScroll");
-            if (nsReply.isValid()) {
-                m_naturalScroll = nsReply.value().toBool();
+            if (props.contains(QStringLiteral("naturalScroll"))) {
+                m_naturalScroll = props.value(QStringLiteral("naturalScroll")).toBool();
             }
-            QDBusReply<QVariant> sfReply = dev.call("Get", "org.kde.KWin.InputDevice", "scrollFactor");
-            if (sfReply.isValid()) {
+            if (props.contains(QStringLiteral("scrollFactor"))) {
                 bool ok = false;
-                double sf = sfReply.value().toDouble(&ok);
+                double sf = props.value(QStringLiteral("scrollFactor")).toDouble(&ok);
                 if (ok && sf > 0.0) {
                     m_scrollFactor = sf;
                 }
             }
-            QDBusReply<QVariant> lhReply = dev.call("Get", "org.kde.KWin.InputDevice", "leftHanded");
-            if (lhReply.isValid() && lhReply.value().toBool()) {
+            if (props.value(QStringLiteral("leftHanded")).toBool()) {
                 m_leftHanded = true;
             }
 

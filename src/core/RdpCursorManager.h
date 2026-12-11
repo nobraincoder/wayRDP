@@ -29,16 +29,36 @@ public:
     static QByteArray createAndMask(const QImage &image);
 
 private:
+    friend class WayRdpUnitTests;
+
+    struct RawCursorKey {
+        qint64 cacheKey{0};
+        QPoint hotspot;
+
+        bool operator==(const RawCursorKey &other) const noexcept {
+            return cacheKey == other.cacheKey && hotspot == other.hotspot;
+        }
+
+        friend size_t qHash(const RawCursorKey &key, size_t seed = 0) noexcept {
+            return qHashMulti(seed, key.cacheKey, key.hotspot.x(), key.hotspot.y());
+        }
+    };
+
     struct CursorCacheEntry {
         uint32_t cacheId{0};
         QPoint hotspot;
         size_t contentHash{0};
         QImage image;
+        QList<RawCursorKey> rawKeys;
         std::chrono::steady_clock::time_point lastUsed;
     };
 
+    void activateCachedCursor(freerdp_peer* peer, uint32_t cacheId, const QImage &rawImage, const QPoint &hotspot);
+
     mutable QMutex m_mutex;
     QHash<uint32_t, CursorCacheEntry> m_cursorCache;
+    QMultiHash<size_t, uint32_t> m_hashToCacheIds;
+    QHash<RawCursorKey, uint32_t> m_rawKeyToCacheId;
     bool m_hasLastUsed{false};
     uint32_t m_lastUsedCacheId{0};
     QPoint m_lastHotspot;

@@ -1,11 +1,30 @@
 #include "audio/QtAudioController.h"
 #include <pulse/context.h>
+#include <pulse/def.h>
 #include <pulse/error.h>
+#include <pulse/introspect.h>
 #include <pulse/stream.h>
 #include <pulse/thread-mainloop.h>
 #include <QDebug>
-#include <QProcess>
+#include <QList>
 #include <algorithm>
+#include <cstring>
+
+namespace {
+
+struct PulseOperationSuccess {
+    pa_threaded_mainloop *mainloop{nullptr};
+    bool ok{false};
+};
+
+void pulseSuccessCallback(pa_context *, int success, void *userdata)
+{
+    auto *state = static_cast<PulseOperationSuccess *>(userdata);
+    state->ok = (success != 0);
+    pa_threaded_mainloop_signal(state->mainloop, 0);
+}
+
+} // namespace
 
 QtAudioController::QtAudioController(QObject *parent)
     : QObject(parent)
@@ -106,8 +125,28 @@ void QtAudioController::handleStreamRead(pa_stream *s)
     }
 }
 
+bool QtAudioController::waitForOperation(pa_operation *op) const
+{
+    if (!op) {
+        return false;
+    }
+    while (pa_operation_get_state(op) == PA_OPERATION_RUNNING) {
+        if (!m_paContext || !PA_CONTEXT_IS_GOOD(pa_context_get_state(m_paContext))) {
+            pa_operation_cancel(op);
+            pa_operation_unref(op);
+            return false;
+        }
+        pa_threaded_mainloop_wait(m_mainloop);
+    }
+    const bool done = (pa_operation_get_state(op) == PA_OPERATION_DONE);
+    pa_operation_unref(op);
+    return done;
+}
+
 void QtAudioController::startAudioCapture(uint32_t sampleRate)
 {
+    static_assert(kInvalidModuleIndex == PA_INVALID_INDEX,
+                  "kInvalidModuleIndex must match PA_INVALID_INDEX");
     stopAudioCapture();
 
     if (sampleRate == 0) sampleRate = 48000;
@@ -119,52 +158,6 @@ void QtAudioController::startAudioCapture(uint32_t sampleRate)
         QString v = qEnvironmentVariable("RDP_AUDIO_VIRTUAL_SINK").trimmed().toLower();
         if (v == "0" || v == "false" || v == "no") {
             useVirtualSink = false;
-        }
-    }
-
-    if (useVirtualSink) {
-        // Ensure any pre-existing wayrdp_sink modules from prior crashes or runs are cleanly removed
-        QProcess cleanupProc;
-        cleanupProc.start("pactl", QStringList() << "list" << "modules" << "short");
-        if (cleanupProc.waitForFinished(1000)) {
-            QString out = QString::fromUtf8(cleanupProc.readAllStandardOutput());
-            for (const QString &line : out.split('\n')) {
-                if (line.contains("wayrdp_sink")) {
-                    QString modId = line.section('\t', 0, 0).trimmed();
-                    if (!modId.isEmpty()) {
-                        QProcess::execute("pactl", QStringList() << "unload-module" << modId);
-                    }
-                }
-            }
-        }
-
-        // Save current default sink
-        QProcess proc;
-        proc.start("pactl", QStringList() << "get-default-sink");
-        if (proc.waitForFinished(1000)) {
-            QString out = QString::fromUtf8(proc.readAllStandardOutput()).trimmed();
-            if (!out.isEmpty() && out != "wayrdp_sink") {
-                m_originalDefaultSink = out;
-            }
-        }
-
-        // Load dedicated virtual null-sink for wayRDP in s16le (matching our capture format)
-        // to avoid PipeWire float32->s16le conversion that introduces dithering artifacts.
-        proc.start("pactl", QStringList() << "load-module" << "module-null-sink"
-                                          << "sink_name=wayrdp_sink"
-                                          << "sink_properties=device.description=\"wayRDP_Audio\""
-                                          << QString("rate=%1").arg(sampleRate)
-                                          << "format=s16le"
-                                          << "channels=2");
-        if (proc.waitForFinished(1000)) {
-            bool ok = false;
-            uint32_t id = QString::fromUtf8(proc.readAllStandardOutput()).trimmed().toUInt(&ok);
-            if (ok && id > 0) {
-                m_sinkModuleId = id;
-                QProcess::execute("pactl", QStringList() << "set-default-sink" << "wayrdp_sink");
-                qInfo() << "QtAudioController: Created dedicated virtual audio sink 'wayrdp_sink' (Module ID:"
-                        << m_sinkModuleId << ") - desktop audio routed cleanly to remote session";
-            }
         }
     }
 
@@ -200,18 +193,6 @@ void QtAudioController::startAudioCapture(uint32_t sampleRate)
     attr.prebuf = static_cast<uint32_t>(-1);
     attr.minreq = static_cast<uint32_t>(-1);
     attr.fragsize = m_chunkSize;
-
-    QByteArray deviceName;
-    const char* dev = nullptr;
-    if (qEnvironmentVariableIsSet("RDP_AUDIO_DEVICE")) {
-        deviceName = qgetenv("RDP_AUDIO_DEVICE");
-        if (!deviceName.isEmpty()) {
-            dev = deviceName.constData();
-        }
-    }
-    if (!dev) {
-        dev = (m_sinkModuleId > 0) ? "wayrdp_sink.monitor" : "@DEFAULT_MONITOR@";
-    }
 
     m_mainloop = pa_threaded_mainloop_new();
     if (!m_mainloop) {
@@ -261,6 +242,90 @@ void QtAudioController::startAudioCapture(uint32_t sampleRate)
             return;
         }
         pa_threaded_mainloop_wait(m_mainloop);
+    }
+
+    if (useVirtualSink) {
+        // Ensure any pre-existing wayrdp_sink modules from prior crashes or runs are cleanly removed
+        struct ModuleListState {
+            pa_threaded_mainloop *mainloop;
+            QList<uint32_t> staleModuleIds;
+        } moduleListState{m_mainloop, {}};
+
+        auto moduleListCb = [](pa_context *, const pa_module_info *info, int eol, void *userdata) {
+            auto *state = static_cast<ModuleListState *>(userdata);
+            if (eol > 0) {
+                pa_threaded_mainloop_signal(state->mainloop, 0);
+                return;
+            }
+            if (info && info->argument && std::strstr(info->argument, "wayrdp_sink") != nullptr) {
+                state->staleModuleIds.append(info->index);
+            }
+        };
+        waitForOperation(pa_context_get_module_info_list(m_paContext, moduleListCb, &moduleListState));
+
+        for (uint32_t staleId : std::as_const(moduleListState.staleModuleIds)) {
+            PulseOperationSuccess unloadState{m_mainloop, false};
+            waitForOperation(pa_context_unload_module(m_paContext, staleId, pulseSuccessCallback, &unloadState));
+        }
+
+        // Save current default sink
+        struct ServerInfoState {
+            pa_threaded_mainloop *mainloop;
+            QString defaultSink;
+        } serverInfoState{m_mainloop, {}};
+
+        auto serverInfoCb = [](pa_context *, const pa_server_info *info, void *userdata) {
+            auto *state = static_cast<ServerInfoState *>(userdata);
+            if (info && info->default_sink_name) {
+                state->defaultSink = QString::fromUtf8(info->default_sink_name);
+            }
+            pa_threaded_mainloop_signal(state->mainloop, 0);
+        };
+        waitForOperation(pa_context_get_server_info(m_paContext, serverInfoCb, &serverInfoState));
+
+        if (!serverInfoState.defaultSink.isEmpty() && serverInfoState.defaultSink != QStringLiteral("wayrdp_sink")) {
+            m_originalDefaultSink = serverInfoState.defaultSink;
+        }
+
+        // Load dedicated virtual null-sink for wayRDP in s16le (matching our capture format)
+        // to avoid PipeWire float32->s16le conversion that introduces dithering artifacts.
+        struct LoadModuleState {
+            pa_threaded_mainloop *mainloop;
+            uint32_t index;
+        } loadState{m_mainloop, PA_INVALID_INDEX};
+
+        auto loadIndexCb = [](pa_context *, uint32_t idx, void *userdata) {
+            auto *state = static_cast<LoadModuleState *>(userdata);
+            state->index = idx;
+            pa_threaded_mainloop_signal(state->mainloop, 0);
+        };
+        const QByteArray moduleArgs =
+            QStringLiteral("sink_name=wayrdp_sink sink_properties=device.description=\"wayRDP_Audio\" "
+                           "rate=%1 format=s16le channels=2")
+                .arg(sampleRate)
+                .toUtf8();
+        if (waitForOperation(pa_context_load_module(m_paContext, "module-null-sink",
+                                                    moduleArgs.constData(), loadIndexCb, &loadState)) &&
+            loadState.index != PA_INVALID_INDEX) {
+            m_sinkModuleId = loadState.index;
+            PulseOperationSuccess defaultSinkState{m_mainloop, false};
+            waitForOperation(pa_context_set_default_sink(m_paContext, "wayrdp_sink",
+                                                         pulseSuccessCallback, &defaultSinkState));
+            qInfo() << "QtAudioController: Created dedicated virtual audio sink 'wayrdp_sink' (Module ID:"
+                    << m_sinkModuleId << ") - desktop audio routed cleanly to remote session";
+        }
+    }
+
+    QByteArray deviceName;
+    const char *dev = nullptr;
+    if (qEnvironmentVariableIsSet("RDP_AUDIO_DEVICE")) {
+        deviceName = qgetenv("RDP_AUDIO_DEVICE");
+        if (!deviceName.isEmpty()) {
+            dev = deviceName.constData();
+        }
+    }
+    if (!dev) {
+        dev = (m_sinkModuleId != kInvalidModuleIndex) ? "wayrdp_sink.monitor" : "@DEFAULT_MONITOR@";
     }
 
     auto connectStream = [&](const char *targetDev) -> bool {
@@ -328,6 +393,24 @@ void QtAudioController::stopAudioCapture()
             pa_stream_unref(m_paStream);
             m_paStream = nullptr;
         }
+        if (m_sinkModuleId != kInvalidModuleIndex) {
+            if (m_paContext && PA_CONTEXT_IS_GOOD(pa_context_get_state(m_paContext))) {
+                if (!m_originalDefaultSink.isEmpty()) {
+                    const QByteArray origSinkUtf8 = m_originalDefaultSink.toUtf8();
+                    PulseOperationSuccess restoreState{m_mainloop, false};
+                    if (waitForOperation(pa_context_set_default_sink(m_paContext, origSinkUtf8.constData(),
+                                                                   pulseSuccessCallback, &restoreState)) &&
+                        restoreState.ok) {
+                        qInfo() << "QtAudioController: Restored host default audio sink to:" << m_originalDefaultSink;
+                    }
+                }
+                PulseOperationSuccess unloadState{m_mainloop, false};
+                waitForOperation(pa_context_unload_module(m_paContext, m_sinkModuleId,
+                                                          pulseSuccessCallback, &unloadState));
+            }
+            m_sinkModuleId = kInvalidModuleIndex;
+            m_originalDefaultSink.clear();
+        }
         if (m_paContext) {
             pa_context_set_state_callback(m_paContext, nullptr, nullptr);
             pa_context_disconnect(m_paContext);
@@ -343,14 +426,6 @@ void QtAudioController::stopAudioCapture()
     }
 
     m_accumBuffer.clear();
-
-    if (m_sinkModuleId > 0) {
-        if (!m_originalDefaultSink.isEmpty()) {
-            QProcess::execute("pactl", QStringList() << "set-default-sink" << m_originalDefaultSink);
-            qInfo() << "QtAudioController: Restored host default audio sink to:" << m_originalDefaultSink;
-        }
-        QProcess::execute("pactl", QStringList() << "unload-module" << QString::number(m_sinkModuleId));
-        m_sinkModuleId = 0;
-        m_originalDefaultSink.clear();
-    }
+    m_sinkModuleId = kInvalidModuleIndex;
+    m_originalDefaultSink.clear();
 }

@@ -584,7 +584,8 @@ void RdpCliprdrChannel::requestNextFileChunkLocked(CliprdrServerContext* context
 
     uint64_t offset = item.receivedBytes;
     uint64_t remaining = item.fileSize - item.receivedBytes;
-    UINT32 chunkSize = static_cast<UINT32>(std::min<uint64_t>(65536, remaining));
+    constexpr uint64_t kMaxFileContentsChunkBytes = 524288; // 512 KB to cut per-chunk RTT overhead
+    UINT32 chunkSize = static_cast<UINT32>(std::min<uint64_t>(kMaxFileContentsChunkBytes, remaining));
 
     CLIPRDR_FILE_CONTENTS_REQUEST req;
     memset(&req, 0, sizeof(req));
@@ -600,8 +601,8 @@ void RdpCliprdrChannel::requestNextFileChunkLocked(CliprdrServerContext* context
 
     item.requestedBytes = offset + chunkSize;
 
-    qInfo() << "CLIPRDR: Requesting chunk for file [" << m_currentIncomingFileIndex << "]"
-            << item.fileName << "offset:" << offset << "size:" << req.cbRequested << "streamId:" << req.streamId;
+    qDebug() << "CLIPRDR: Requesting chunk for file [" << m_currentIncomingFileIndex << "]"
+             << item.fileName << "offset:" << offset << "size:" << req.cbRequested << "streamId:" << req.streamId;
     context->ServerFileContentsRequest(context, &req);
 }
 
@@ -610,10 +611,10 @@ UINT RdpCliprdrChannel::cliprdr_client_file_contents_request(CliprdrServerContex
     if (!context || !context->custom || !fileContentsRequest) return CHANNEL_RC_OK;
     auto* channel = static_cast<RdpCliprdrChannel*>(context->custom);
 
-    qInfo() << "CLIPRDR: ClientFileContentsRequest: listIndex=" << fileContentsRequest->listIndex
-            << "dwFlags=" << fileContentsRequest->dwFlags
-            << "streamId=" << fileContentsRequest->streamId
-            << "cbRequested=" << fileContentsRequest->cbRequested;
+    qDebug() << "CLIPRDR: ClientFileContentsRequest: listIndex=" << fileContentsRequest->listIndex
+             << "dwFlags=" << fileContentsRequest->dwFlags
+             << "streamId=" << fileContentsRequest->streamId
+             << "cbRequested=" << fileContentsRequest->cbRequested;
 
     CLIPRDR_FILE_CONTENTS_RESPONSE resp;
     memset(&resp, 0, sizeof(resp));

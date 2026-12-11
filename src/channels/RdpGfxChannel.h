@@ -19,7 +19,6 @@
 struct QueuedVideoFrame {
     QByteArray data;
     bool isKeyFrame{false};
-    size_t hash{0};
 };
 
 class RdpGfxChannel : public QObject
@@ -47,10 +46,13 @@ public:
     RdpgfxServerContext* context() const { return m_context; }
     void markOpened();
 
+    static UINT32 encodeTimestamp(uint64_t monotonicMs);
+
 signals:
     void frameAcknowledged(uint32_t frameId, int64_t rttMs);
 
 private:
+    friend class WayRdpUnitTests;
     static BOOL channelIdAssignedCallback(RdpgfxServerContext* context, UINT32 channelId);
     static UINT capsAdvertiseCallback(RdpgfxServerContext* context, const RDPGFX_CAPS_ADVERTISE_PDU* capsAdvertise);
     static UINT frameAcknowledgeCallback(RdpgfxServerContext* context, const RDPGFX_FRAME_ACKNOWLEDGE_PDU* frameAcknowledge);

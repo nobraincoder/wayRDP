@@ -32,6 +32,9 @@ private:
     static void streamReadCallback(pa_stream *s, size_t length, void *userdata);
 
     void handleStreamRead(pa_stream *s);
+    bool waitForOperation(struct pa_operation *op) const;
+
+    static constexpr uint32_t kInvalidModuleIndex = ~0u;
 
     std::atomic<bool> m_recording{false};
     uint32_t m_sampleRate{48000};
@@ -47,7 +50,7 @@ private:
     QElapsedTimer m_latencyLogTimer;
 
     QString m_originalDefaultSink;
-    uint32_t m_sinkModuleId{0};
+    uint32_t m_sinkModuleId{kInvalidModuleIndex};
 };
 
 #endif // QTAUDIOCONTROLLER_H
