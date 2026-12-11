@@ -71,8 +71,7 @@ echo "   Build completed successfully."
 # 3. Install binary to ~/.local/bin
 echo -e "\n-> Installing executable to ${BIN_INSTALL_DIR}..."
 mkdir -p "${BIN_INSTALL_DIR}"
-cp build/wayrdp "${BIN_INSTALL_DIR}/wayrdp"
-chmod +x "${BIN_INSTALL_DIR}/wayrdp"
+install -m 755 build/wayrdp "${BIN_INSTALL_DIR}/wayrdp"
 echo "   Installed ${BIN_INSTALL_DIR}/wayrdp"
 
 # 4. Install configuration file if not already present
