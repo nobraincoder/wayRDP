@@ -13,6 +13,7 @@ public:
     ~SystemInputSettings() override = default;
 
     void reload();
+    void reloadFromDirectory(const QString &configDir, bool queryDBus = true);
 
     bool isNaturalScroll() const { return m_naturalScroll; }
     double scrollFactor() const { return m_scrollFactor; }
@@ -35,10 +36,10 @@ signals:
 
 private:
     void queryKWinDBus();
-    void parseConfigFile();
+    void parseConfigFile(const QString &configDir);
     void applyEnvironmentOverrides();
 
-    bool m_naturalScroll{true};
+    bool m_naturalScroll{false};
     double m_scrollFactor{1.0};
     double m_windowsScrollScale{0.5};
     bool m_invertHScroll{false};

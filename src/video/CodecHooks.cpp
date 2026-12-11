@@ -41,8 +41,8 @@ extern "C" Q_DECL_EXPORT int avcodec_open2(AVCodecContext *avctx, const AVCodec 
         return -1;
     }
 
-    if (codec && avctx) {
-        int gopSize = 120;
+    if (codec && avctx && codec->type == AVMEDIA_TYPE_VIDEO) {
+        int gopSize = 30;
         bool ok = false;
         int envGop = qEnvironmentVariable("RDP_GOP_SIZE").toInt(&ok);
         if (ok && envGop > 0) {
@@ -92,7 +92,8 @@ extern "C" Q_DECL_EXPORT int avcodec_send_frame(AVCodecContext *avctx, const AVF
         return -1;
     }
 
-    if (frame && s_requestKeyframe.exchange(false, std::memory_order_acq_rel)) {
+    if (avctx && avctx->codec_type == AVMEDIA_TYPE_VIDEO && frame &&
+        s_requestKeyframe.exchange(false, std::memory_order_acq_rel)) {
         AVFrame *mutable_frame = const_cast<AVFrame*>(frame);
         mutable_frame->pict_type = AV_PICTURE_TYPE_I;
 #ifdef AV_FRAME_FLAG_KEY

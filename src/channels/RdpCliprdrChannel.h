@@ -5,10 +5,12 @@
 #include <QString>
 #include <QStringList>
 #include <QByteArray>
+#include <QDateTime>
 #include <QFile>
 #include <QHash>
 #include <QList>
 #include <atomic>
+#include <cstddef>
 #include <freerdp/freerdp.h>
 #include <freerdp/server/cliprdr.h>
 #include <winpr/wtsapi.h>
@@ -18,6 +20,14 @@ class RdpCliprdrChannel : public QObject
 {
     Q_OBJECT
 public:
+    struct OutgoingFileEntry {
+        QString fullPath;
+        QString relativePath;
+        bool isDirectory{false};
+        uint64_t fileSize{0};
+        QDateTime lastModified;
+    };
+
     explicit RdpCliprdrChannel(QObject *parent = nullptr);
     ~RdpCliprdrChannel() override;
 
@@ -25,6 +35,10 @@ public:
     void close();
 
     bool isReady() const { return m_cliprdrReady.load(); }
+
+    static QString sanitizeClipboardFileName(const QString &rawName, int fallbackIndex);
+    static QString decodeBoundedUtf16(const char16_t *data, size_t maxCodeUnits);
+    static QByteArray buildFileGroupDescriptorW(const QList<OutgoingFileEntry> &entries);
 
 public slots:
     void onHostClipboardChanged(const QString &text);
@@ -46,11 +60,16 @@ private:
     static UINT cliprdr_client_lock_clipboard_data(CliprdrServerContext* context, const CLIPRDR_LOCK_CLIPBOARD_DATA* lockClipboardData);
     static UINT cliprdr_client_unlock_clipboard_data(CliprdrServerContext* context, const CLIPRDR_UNLOCK_CLIPBOARD_DATA* unlockClipboardData);
 
-    void startNextIncomingFile(CliprdrServerContext* context);
-    void requestNextFileChunk(CliprdrServerContext* context);
+    // Caller must hold m_mutex
+    QStringList startNextIncomingFileLocked(CliprdrServerContext* context);
+    void requestNextFileChunkLocked(CliprdrServerContext* context);
+    void cleanupIncomingTransfersLocked();
+    static void sendServerFormatList(CliprdrServerContext* context, bool includeFiles,
+                                     UINT32 formatFileGroupDescriptorW, UINT32 formatFileContents);
 
     CliprdrServerContext* m_context{nullptr};
     mutable QMutex m_mutex;
+    mutable QMutex m_sendMutex;
     std::atomic<bool> m_cliprdrReady{false};
 
     UINT32 m_formatFileGroupDescriptorW{0xC001};

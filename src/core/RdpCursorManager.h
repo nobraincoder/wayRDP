@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QImage>
+#include <QMutex>
 #include <QPoint>
 #include <QRect>
 #include <QHash>
@@ -23,6 +24,10 @@ public:
     // Clears cached cursor entries on disconnect
     void reset();
 
+    static QRect findContentBounds(const QImage &image);
+    static QByteArray createXorMask(const QImage &image);
+    static QByteArray createAndMask(const QImage &image);
+
 private:
     struct CursorCacheEntry {
         uint32_t cacheId{0};
@@ -32,10 +37,7 @@ private:
         std::chrono::steady_clock::time_point lastUsed;
     };
 
-    static QRect findContentBounds(const QImage &image);
-    static QByteArray createXorMask(const QImage &image);
-    static QByteArray createAndMask(const QImage &image);
-
+    mutable QMutex m_mutex;
     QHash<uint32_t, CursorCacheEntry> m_cursorCache;
     bool m_hasLastUsed{false};
     uint32_t m_lastUsedCacheId{0};

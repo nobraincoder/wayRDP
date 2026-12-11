@@ -2,9 +2,23 @@
 #include <algorithm>
 #include <QDebug>
 
-QRect RdpCursorManager::findContentBounds(const QImage &image)
+static QImage ensure32BitAlphaImage(const QImage &image)
 {
-    if (image.isNull()) return QRect();
+    switch (image.format()) {
+    case QImage::Format_ARGB32:
+    case QImage::Format_ARGB32_Premultiplied:
+    case QImage::Format_RGBA8888:
+    case QImage::Format_RGBA8888_Premultiplied:
+        return image;
+    default:
+        return image.convertToFormat(QImage::Format_ARGB32);
+    }
+}
+
+QRect RdpCursorManager::findContentBounds(const QImage &rawImage)
+{
+    if (rawImage.isNull()) return QRect();
+    const QImage image = ensure32BitAlphaImage(rawImage);
     const int width = image.width();
     const int height = image.height();
     int minX = width;
@@ -42,8 +56,9 @@ QByteArray RdpCursorManager::createXorMask(const QImage &image)
     return QByteArray(reinterpret_cast<const char *>(converted.constBits()), converted.sizeInBytes());
 }
 
-QByteArray RdpCursorManager::createAndMask(const QImage &image)
+QByteArray RdpCursorManager::createAndMask(const QImage &rawImage)
 {
+    const QImage image = ensure32BitAlphaImage(rawImage);
     const int width = image.width();
     const int height = image.height();
     int andStep = ((width + 7) / 8);
@@ -83,6 +98,8 @@ void RdpCursorManager::updateCursorShape(freerdp_peer* peer, const QImage &image
         qWarning() << "RdpCursorManager: null context/update/pointer";
         return;
     }
+
+    QMutexLocker locker(&m_mutex);
 
     auto updatePointer = peer->context->update->pointer;
 
@@ -136,8 +153,9 @@ void RdpCursorManager::updateCursorShape(freerdp_peer* peer, const QImage &image
     }
 
     // Check if processed cursor is already in client cache
+    const QImage cropped32 = cropped.convertToFormat(QImage::Format_ARGB32);
     const qint64 targetCacheKey = cropped.cacheKey();
-    const size_t targetHash = qHashBits(cropped.constBits(), cropped.sizeInBytes());
+    const size_t targetHash = qHashBits(cropped32.constBits(), cropped32.sizeInBytes());
     auto itr = std::find_if(m_cursorCache.begin(), m_cursorCache.end(),
         [&cropped, &newHotspot, targetCacheKey, targetHash](const CursorCacheEntry &cached) {
             if (cached.hotspot != newHotspot || cached.image.size() != cropped.size()) {
@@ -265,6 +283,7 @@ void RdpCursorManager::updateCursorShape(freerdp_peer* peer, const QImage &image
 
 void RdpCursorManager::reset()
 {
+    QMutexLocker locker(&m_mutex);
     m_cursorCache.clear();
     m_hasLastUsed = false;
     m_lastUsedCacheId = 0;

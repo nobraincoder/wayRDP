@@ -49,7 +49,6 @@ public:
 
 signals:
     void frameAcknowledged(uint32_t frameId, int64_t rttMs);
-    void keyFrameNeeded();
 
 private:
     static BOOL channelIdAssignedCallback(RdpgfxServerContext* context, UINT32 channelId);
@@ -61,6 +60,7 @@ private:
     void stopSubmissionThread();
     void submitFrame(const QueuedVideoFrame &frame);
     bool hasInFlightCapacity();
+    void handleFrameAcknowledge(uint32_t frameId);
 
     RdpgfxServerContext* m_context{nullptr};
     mutable QMutex m_mutex;
@@ -68,8 +68,7 @@ private:
     std::atomic<bool> m_gfxOpened{false};
     std::atomic<bool> m_gfxReady{false};
     std::atomic<bool> m_outputSuppressed{false};
-    std::atomic<bool> m_waitingForKeyFrame{false};
-    std::atomic<int> m_droppedFramesWaitingForKey{0};
+    bool m_waitingForKeyFrame{false};
 
     std::atomic<uint32_t> m_lastSentFrameId{0};
     std::atomic<uint32_t> m_lastAckedFrameId{0};

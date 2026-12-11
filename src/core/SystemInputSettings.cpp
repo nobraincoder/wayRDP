@@ -49,9 +49,15 @@ SystemInputSettings::SystemInputSettings(QObject *parent)
 
 void SystemInputSettings::reload()
 {
+    reloadFromDirectory(getKdeConfigDirectory(), true);
+}
+
+void SystemInputSettings::reloadFromDirectory(const QString &configDir, bool queryDBus)
+{
     // Default baseline values
     m_naturalScroll = false;
     m_scrollFactor = 1.0;
+    m_windowsScrollScale = 0.5;
     m_invertHScroll = false;
     m_invertVScroll = false;
     m_hasCustomScale = false;
@@ -60,10 +66,12 @@ void SystemInputSettings::reload()
     m_cursorSize = 24;
 
     // 1. Query live KWin D-Bus
-    queryKWinDBus();
+    if (queryDBus) {
+        queryKWinDBus();
+    }
 
-    // 2. Parse ~/.config/kcminputrc and kdeglobals
-    parseConfigFile();
+    // 2. Parse <configDir>/kcminputrc and kdeglobals
+    parseConfigFile(configDir);
 
     // 3. Apply Environment overrides
     applyEnvironmentOverrides();
@@ -125,9 +133,11 @@ void SystemInputSettings::queryKWinDBus()
     }
 }
 
-void SystemInputSettings::parseConfigFile()
+void SystemInputSettings::parseConfigFile(const QString &configDir)
 {
-    QString configPath = getKdeConfigDirectory() + "/kcminputrc";
+    bool hasKcmCursorTheme = false;
+    bool hasKcmCursorSize = false;
+    QString configPath = configDir + "/kcminputrc";
     QFile file(configPath);
     if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
         QTextStream in(&file);
@@ -168,35 +178,54 @@ void SystemInputSettings::parseConfigFile()
                 if (key.compare("LeftHanded", Qt::CaseInsensitive) == 0) {
                     m_leftHanded = (val.compare("true", Qt::CaseInsensitive) == 0);
                 } else if (key.compare("cursorTheme", Qt::CaseInsensitive) == 0) {
-                    m_cursorTheme = val;
+                    if (!val.isEmpty()) {
+                        m_cursorTheme = val;
+                        hasKcmCursorTheme = true;
+                    }
                 } else if (key.compare("cursorSize", Qt::CaseInsensitive) == 0) {
                     bool ok = false;
                     int sz = val.toInt(&ok);
                     if (ok && sz > 0) {
                         m_cursorSize = sz;
+                        hasKcmCursorSize = true;
                     }
                 }
             }
         }
     }
 
-    // Check kdeglobals for system cursor size if not set in kcminputrc
-    QString globalsPath = getKdeConfigDirectory() + "/kdeglobals";
-    QFile globalsFile(globalsPath);
-    if (globalsFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        QTextStream in(&globalsFile);
-        while (!in.atEnd()) {
-            QString line = in.readLine().trimmed();
-            if (line.startsWith("cursorSize=", Qt::CaseInsensitive)) {
-                bool ok = false;
-                int sz = line.mid(11).trimmed().toInt(&ok);
-                if (ok && sz > 0) {
-                    m_cursorSize = sz;
+    // Check kdeglobals for system cursor size/theme only if not already set in kcminputrc
+    if (!hasKcmCursorSize || !hasKcmCursorTheme) {
+        QString globalsPath = configDir + "/kdeglobals";
+        QFile globalsFile(globalsPath);
+        if (globalsFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            QTextStream in(&globalsFile);
+            QString currentSection;
+            while (!in.atEnd()) {
+                QString line = in.readLine().trimmed();
+                if (line.isEmpty() || line.startsWith('#') || line.startsWith(';'))
+                    continue;
+                if (line.startsWith('[') && line.endsWith(']')) {
+                    currentSection = line.mid(1, line.length() - 2).toLower();
+                    continue;
                 }
-            } else if (line.startsWith("cursorTheme=", Qt::CaseInsensitive)) {
-                QString theme = line.mid(12).trimmed();
-                if (!theme.isEmpty()) {
-                    m_cursorTheme = theme;
+                if (currentSection != "icons" && currentSection != "kde") {
+                    continue;
+                }
+                int eqIdx = line.indexOf('=');
+                if (eqIdx == -1) continue;
+                QString key = line.left(eqIdx).trimmed();
+                QString val = line.mid(eqIdx + 1).trimmed();
+                if (!hasKcmCursorSize && key.compare("cursorSize", Qt::CaseInsensitive) == 0) {
+                    bool ok = false;
+                    int sz = val.toInt(&ok);
+                    if (ok && sz > 0) {
+                        m_cursorSize = sz;
+                    }
+                } else if (!hasKcmCursorTheme && key.compare("cursorTheme", Qt::CaseInsensitive) == 0) {
+                    if (!val.isEmpty()) {
+                        m_cursorTheme = val;
+                    }
                 }
             }
         }

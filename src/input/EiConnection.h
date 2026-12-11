@@ -58,8 +58,10 @@ public:
     [[nodiscard]] bool isValid() const;
     [[nodiscard]] bool hasPointer() const;
     [[nodiscard]] bool hasKeyboard() const;
+    [[nodiscard]] bool hasText() const;
 
-    void sendPointerMotionAbsolute(double x, double y, const QSize &streamSize, const QString &mappingId = QString());
+    void sendPointerMotionAbsolute(double x, double y, const QSize &streamSize,
+                                   const QString &mappingId = QString(), double scale = 1.0);
     void sendPointerMotion(double dx, double dy);
     bool sendPointerButton(int button, uint state);
     void sendPointerAxis(double dx, double dy);

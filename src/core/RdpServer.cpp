@@ -1,5 +1,6 @@
 #include "core/RdpServer.h"
 #include <algorithm>
+#include <cmath>
 #include <QDebug>
 #include <QProcess>
 #include <QFile>
@@ -9,7 +10,9 @@
 #include <QUrl>
 #include <QCoreApplication>
 #include <QDBusInterface>
-#include <QDBusReply>
+#include <QDBusPendingCall>
+#include <QDBusPendingCallWatcher>
+#include <QDBusPendingReply>
 #include <QDBusConnection>
 #include <QDateTime>
 #include <QTime>
@@ -19,34 +22,49 @@
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/codec/color.h>
+#include <openssl/crypto.h>
 #include <winpr/thread.h>
 #include <winpr/wtsapi.h>
 #include <winpr/sysinfo.h>
 #include <winpr/input.h>
 #include <xkbcommon/xkbcommon.h>
 #include <linux/input-event-codes.h>
-#include <security/pam_appl.h>
-#include <winpr/ntlm.h>
-#include <QTextStream>
+#include <unistd.h>
 
-static QString decodeCredential(const char* data, int length, bool unicode)
+int16_t RdpServer::decodeWheelDelta(UINT16 flags)
 {
-    if (!data || length <= 0) {
-        return QString();
+    int axis = flags & WheelRotationMask;
+    if (axis & PTR_FLAGS_WHEEL_NEGATIVE) {
+        axis = (~axis & WheelRotationMask) + 1;
     }
+    return (flags & PTR_FLAGS_WHEEL_NEGATIVE)
+               ? -static_cast<int16_t>(axis)
+               : static_cast<int16_t>(axis);
+}
 
-    if (unicode) {
-        const auto* u16 = reinterpret_cast<const char16_t*>(data);
-        const int count = std::max(0, length / 2);
-        return QString::fromRawData(u16, count);
+uint32_t RdpServer::assembleSurrogatePair(uint16_t highSurrogate, uint16_t lowSurrogate)
+{
+    if (highSurrogate < 0xD800 || highSurrogate > 0xDBFF ||
+        lowSurrogate < 0xDC00 || lowSurrogate > 0xDFFF) {
+        return 0;
     }
+    return 0x10000u + (((static_cast<uint32_t>(highSurrogate) - 0xD800u) << 10) |
+                       (static_cast<uint32_t>(lowSurrogate) - 0xDC00u));
+}
 
-    return QString::fromLatin1(QByteArray(data, length));
+QSize RdpServer::sanitizeDesktopSize(int width, int height)
+{
+    int w = std::clamp(width, 64, 16384);
+    int h = std::clamp(height, 64, 16384);
+    // H.264 YUV 4:2:0 (AVC420) requires even dimensions
+    w &= ~1;
+    h &= ~1;
+    return QSize(w, h);
 }
 
 RdpServer::RdpServer(QObject *parent)
     : QObject(parent), m_listener(nullptr), m_listenerThread(nullptr), m_running(false),
-      m_rdpsndContext(nullptr), m_activePeer(nullptr), m_audioTimestamp(0), m_audioReady(false)
+      m_rdpsndContext(nullptr), m_activePeer(nullptr), m_audioReady(false)
 {
     WTSRegisterWtsApiFunctionTable(FreeRDP_InitWtsApi());
     m_networkAdaptTimer = new QTimer(this);
@@ -55,7 +73,7 @@ RdpServer::RdpServer(QObject *parent)
 
     connect(&m_gfxChannel, &RdpGfxChannel::frameAcknowledged, this, [this](uint32_t frameId, int64_t rttMs) {
         m_lastAckedFrameId = frameId;
-        if (rttMs > 0) {
+        if (rttMs >= 0) {
             m_lastRttMs = rttMs;
         }
     });
@@ -96,6 +114,64 @@ bool RdpServer::authenticateUser(const QString& username, const QString& passwor
     return AuthManager::authenticateUser(username, password);
 }
 
+void RdpServer::refreshEncodingEnvOverrides()
+{
+    uint32_t maxFps = 60;
+    if (qEnvironmentVariableIsSet("RDP_FPS")) {
+        bool ok = false;
+        int envFps = qEnvironmentVariableIntValue("RDP_FPS", &ok);
+        if (ok && envFps >= 10 && envFps <= 120) {
+            maxFps = static_cast<uint32_t>(envFps);
+        }
+    }
+    m_maxTargetFps = maxFps;
+
+    int envQuality = -1;
+    if (qEnvironmentVariableIsSet("RDP_QUALITY")) {
+        bool ok = false;
+        int parsed = qEnvironmentVariableIntValue("RDP_QUALITY", &ok);
+        if (ok && parsed >= 10 && parsed <= 100) {
+            envQuality = parsed;
+        }
+    }
+    m_envQualityOverride = envQuality;
+}
+
+void RdpServer::cleanupRdpsnd()
+{
+    m_audioReady = false;
+    RdpsndServerContext* sndToFree = nullptr;
+    {
+        QMutexLocker locker(&m_audioMutex);
+        sndToFree = m_rdpsndContext;
+        m_rdpsndContext = nullptr;
+    }
+    if (sndToFree) {
+        if (sndToFree->Close) {
+            sndToFree->Close(sndToFree);
+        }
+        if (sndToFree->Stop) {
+            sndToFree->Stop(sndToFree);
+        }
+        rdpsnd_server_context_free(sndToFree);
+    }
+}
+
+void RdpServer::releasePressedKeys()
+{
+    QSet<quint32> stuck;
+    {
+        QMutexLocker locker(&m_pressedKeysMutex);
+        stuck = m_pressedKeys;
+        m_pressedKeys.clear();
+    }
+    for (auto keycode : stuck) {
+        if (keycode > 0) {
+            emit keyboardKeycode(static_cast<int>(keycode), 0);
+        }
+    }
+}
+
 bool RdpServer::start(int port)
 {
     if (m_running.load())
@@ -109,6 +185,7 @@ bool RdpServer::start(int port)
         qCritical() << "********************************************************************************";
     }
 
+    refreshEncodingEnvOverrides();
     m_peerStopRequested.store(false);
     m_running.store(true);
 
@@ -125,8 +202,11 @@ bool RdpServer::start(int port)
     m_listener->info = this;
     m_listener->PeerAccepted = peerAccepted;
 
-    qInfo() << "Opening FreeRDP listener on primary port" << port;
-    if (!m_listener->Open(m_listener, nullptr, port)) {
+    QByteArray bindAddrBytes = qEnvironmentVariable("RDP_LISTEN_ADDRESS").trimmed().toUtf8();
+    const char* bindAddr = bindAddrBytes.isEmpty() ? nullptr : bindAddrBytes.constData();
+
+    qInfo() << "Opening FreeRDP listener on" << (bindAddr ? bindAddr : "all interfaces") << "port" << port;
+    if (!m_listener->Open(m_listener, bindAddr, static_cast<UINT16>(port))) {
         qWarning() << "Failed to open FreeRDP listener on primary port" << port;
         freerdp_listener_free(m_listener);
         m_listener = nullptr;
@@ -137,7 +217,7 @@ bool RdpServer::start(int port)
     if (port == 3389) {
         int altPort = 3390;
         qInfo() << "Attempting to also open FreeRDP listener on dual port" << altPort;
-        if (!m_listener->Open(m_listener, nullptr, altPort)) {
+        if (!m_listener->Open(m_listener, bindAddr, static_cast<UINT16>(altPort))) {
             qWarning() << "Could not bind to dual port" << altPort << "- continuing on primary port" << port;
         } else {
             qInfo() << "Successfully bound FreeRDP listener to dual port" << altPort;
@@ -159,18 +239,15 @@ void RdpServer::stop()
         m_networkAdaptTimer->stop();
     }
 
-    freerdp_peer* peerToClose = nullptr;
     HANDLE peerThreadToJoin = nullptr;
     {
         QMutexLocker locker(&m_peerMutex);
-        peerToClose = m_activePeer;
-        m_activePeer = nullptr;
+        if (m_activePeer) {
+            m_activePeer->Close(m_activePeer);
+            m_activePeer = nullptr;
+        }
         peerThreadToJoin = m_activePeerThread;
         m_activePeerThread = nullptr;
-    }
-
-    if (peerToClose) {
-        peerToClose->Close(peerToClose);
     }
 
     if (peerThreadToJoin) {
@@ -178,15 +255,11 @@ void RdpServer::stop()
         CloseHandle(peerThreadToJoin);
     }
 
+    releasePressedKeys();
     m_gfxChannel.close();
     m_cliprdrChannel.close();
     m_cursorManager.reset();
-
-    {
-        QMutexLocker locker(&m_audioMutex);
-        m_rdpsndContext = nullptr;
-        m_audioReady = false;
-    }
+    cleanupRdpsnd();
 
     if (m_listener) {
         m_listener->Close(m_listener);
@@ -236,25 +309,19 @@ BOOL RdpServer::peerAccepted(freerdp_listener* listener, freerdp_peer* peer)
         return FALSE;
     }
 
-    freerdp_peer* oldPeer = nullptr;
     HANDLE oldThread = nullptr;
     {
         QMutexLocker locker(&server->m_peerMutex);
         if (server->m_activePeer != nullptr) {
             qInfo() << "Disconnecting previous/stale RDP session to accept new connection from" << peer->hostname;
-            oldPeer = server->m_activePeer;
+            server->m_activePeer->Close(server->m_activePeer);
             server->m_activePeer = nullptr;
             oldThread = server->m_activePeerThread;
             server->m_activePeerThread = nullptr;
         }
         server->m_activePeer = peer;
-        server->m_scrollAccumulatorX = 0.0;
-        server->m_scrollAccumulatorY = 0.0;
     }
 
-    if (oldPeer) {
-        oldPeer->Close(oldPeer);
-    }
     if (oldThread) {
         WaitForSingleObject(oldThread, INFINITE);
         CloseHandle(oldThread);
@@ -386,7 +453,7 @@ static UINT disp_monitor_layout(DispServerContext* context, const DISPLAY_CONTRO
         }
     }
 
-    QSize monitorSize(maxX - minX, maxY - minY);
+    QSize monitorSize = RdpServer::sanitizeDesktopSize(maxX - minX, maxY - minY);
 
     double scale = server->m_clientScale.load();
     bool envScaleOk = false;
@@ -410,15 +477,7 @@ static UINT disp_monitor_layout(DispServerContext* context, const DISPLAY_CONTRO
 
     server->m_clientScale = scale;
 
-    uint32_t maxFps = 60;
-    if (qEnvironmentVariableIsSet("RDP_FPS")) {
-        bool ok = false;
-        int envFps = qEnvironmentVariableIntValue("RDP_FPS", &ok);
-        if (ok && envFps >= 10 && envFps <= 120) {
-            maxFps = envFps;
-        }
-    }
-    server->m_maxTargetFps = maxFps;
+    uint32_t maxFps = server->m_maxTargetFps.load();
     if (server->m_currentFps.load() > maxFps) {
         server->m_currentFps = maxFps;
         emit server->clientEncodingConfigured(maxFps, server->m_currentQuality.load());
@@ -572,51 +631,18 @@ DWORD WINAPI RdpServer::peerThread(LPVOID param)
 
     if (!peer->Initialize(peer)) {
         qWarning() << "Failed to initialize peer";
-        return 0;
-    }
-
-    qInfo() << "Entering peer negotiation loop...";
-    constexpr DWORD MaxPeerEvents = 64;
-    while (server->m_running.load() && !server->m_peerStopRequested.load() && !ctx->activated) {
-        HANDLE events[MaxPeerEvents];
-        DWORD count = peer->GetEventHandles(peer, events, MaxPeerEvents);
-        if (count == 0) {
-            qWarning() << "Failed to get event handles for peer during negotiation";
-            break;
-        }
-        if (count > MaxPeerEvents) {
-            count = MaxPeerEvents;
-        }
-
-        DWORD status = WaitForMultipleObjects(count, events, FALSE, 100);
-        if (server->m_peerStopRequested.load() || !server->m_running.load()) {
-            break;
-        }
-        if (status == WAIT_FAILED) {
-            qWarning() << "WaitForMultipleObjects failed during negotiation";
-            break;
-        }
-
-        if (status != WAIT_TIMEOUT) {
-            if (!peer->CheckFileDescriptor(peer)) {
-                qWarning() << "Peer disconnected during handshake";
+    } else {
+        qInfo() << "Entering peer negotiation loop...";
+        constexpr DWORD MaxPeerEvents = 64;
+        while (server->m_running.load() && !server->m_peerStopRequested.load() && !ctx->activated) {
+            HANDLE events[MaxPeerEvents];
+            DWORD count = peer->GetEventHandles(peer, events, MaxPeerEvents);
+            if (count == 0) {
+                qWarning() << "Failed to get event handles for peer during negotiation";
                 break;
             }
-        }
-    }
-
-    if (ctx->activated && server->m_running.load() && !server->m_peerStopRequested.load()) {
-        qInfo() << "RDP peer connection is fully active!";
-
-        while (server->m_running.load() && !server->m_peerStopRequested.load() && ctx->activated) {
-            HANDLE events[MaxPeerEvents];
-            DWORD count = peer->GetEventHandles(peer, events, MaxPeerEvents - 1);
-            if (count > MaxPeerEvents - 1) {
-                count = MaxPeerEvents - 1;
-            }
-            HANDLE vcmEvent = ctx->vcm ? WTSVirtualChannelManagerGetEventHandle(ctx->vcm) : nullptr;
-            if (vcmEvent && count < MaxPeerEvents) {
-                events[count++] = vcmEvent;
+            if (count > MaxPeerEvents) {
+                count = MaxPeerEvents;
             }
 
             DWORD status = WaitForMultipleObjects(count, events, FALSE, 100);
@@ -624,27 +650,59 @@ DWORD WINAPI RdpServer::peerThread(LPVOID param)
                 break;
             }
             if (status == WAIT_FAILED) {
-                qWarning() << "WaitForMultipleObjects failed inside active peer loop";
+                qWarning() << "WaitForMultipleObjects failed during negotiation";
                 break;
             }
 
             if (status != WAIT_TIMEOUT) {
                 if (!peer->CheckFileDescriptor(peer)) {
-                    qWarning() << "Active peer disconnected";
-                    break;
-                }
-                if (vcmEvent && !WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm)) {
-                    qWarning() << "VCM event check failed or peer disconnected";
+                    qWarning() << "Peer disconnected during handshake";
                     break;
                 }
             }
+        }
 
-            if (ctx->vcm && (!server->m_gfxChannel.isOpened() || !ctx->dispOpened)) {
-                if (WTSVirtualChannelManagerIsChannelJoined(ctx->vcm, "drdynvc")) {
-                    UINT32 dvcState = WTSVirtualChannelManagerGetDrdynvcState(ctx->vcm);
-                    if (dvcState == DRDYNVC_STATE_READY) {
-                        server->m_gfxChannel.markOpened();
-                        setup_and_open_disp(ctx, server);
+        if (ctx->activated && server->m_running.load() && !server->m_peerStopRequested.load()) {
+            qInfo() << "RDP peer connection is fully active!";
+
+            while (server->m_running.load() && !server->m_peerStopRequested.load() && ctx->activated) {
+                HANDLE events[MaxPeerEvents];
+                DWORD count = peer->GetEventHandles(peer, events, MaxPeerEvents - 1);
+                if (count > MaxPeerEvents - 1) {
+                    count = MaxPeerEvents - 1;
+                }
+                HANDLE vcmEvent = ctx->vcm ? WTSVirtualChannelManagerGetEventHandle(ctx->vcm) : nullptr;
+                if (vcmEvent && count < MaxPeerEvents) {
+                    events[count++] = vcmEvent;
+                }
+
+                DWORD status = WaitForMultipleObjects(count, events, FALSE, 100);
+                if (server->m_peerStopRequested.load() || !server->m_running.load()) {
+                    break;
+                }
+                if (status == WAIT_FAILED) {
+                    qWarning() << "WaitForMultipleObjects failed inside active peer loop";
+                    break;
+                }
+
+                if (status != WAIT_TIMEOUT) {
+                    if (!peer->CheckFileDescriptor(peer)) {
+                        qWarning() << "Active peer disconnected";
+                        break;
+                    }
+                    if (vcmEvent && !WTSVirtualChannelManagerCheckFileDescriptor(ctx->vcm)) {
+                        qWarning() << "VCM event check failed or peer disconnected";
+                        break;
+                    }
+                }
+
+                if (ctx->vcm && (!server->m_gfxChannel.isOpened() || !ctx->dispOpened)) {
+                    if (WTSVirtualChannelManagerIsChannelJoined(ctx->vcm, "drdynvc")) {
+                        UINT32 dvcState = WTSVirtualChannelManagerGetDrdynvcState(ctx->vcm);
+                        if (dvcState == DRDYNVC_STATE_READY) {
+                            server->m_gfxChannel.markOpened();
+                            setup_and_open_disp(ctx, server);
+                        }
                     }
                 }
             }
@@ -677,21 +735,20 @@ DWORD WINAPI RdpServer::peerThread(LPVOID param)
     }
 
     if (wasActive) {
+        server->releasePressedKeys();
         server->m_gfxChannel.close();
         server->m_cliprdrChannel.close();
         server->m_cursorManager.reset();
+        server->cleanupRdpsnd();
         if (server->m_networkAdaptTimer) {
             QMetaObject::invokeMethod(server->m_networkAdaptTimer, "stop", Qt::QueuedConnection);
         }
-        server->m_smoothedRttMs = 0;
-        server->m_lastRttMs = 0;
+        server->m_smoothedRttMs = -1;
+        server->m_lastRttMs = -1;
+        server->m_lastAckedFrameId = 0;
+        server->m_lastAdaptedFrameId = 0;
         server->m_currentFps = 60;
         server->m_currentQuality = 95;
-        {
-            QMutexLocker locker(&server->m_audioMutex);
-            server->m_rdpsndContext = nullptr;
-            server->m_audioReady = false;
-        }
     }
 
     if (ctx->activated) {
@@ -700,6 +757,8 @@ DWORD WINAPI RdpServer::peerThread(LPVOID param)
     }
 
     peer->Disconnect(peer);
+    freerdp_peer_context_free(peer);
+    freerdp_peer_free(peer);
 
     if (selfThreadHandle) {
         CloseHandle(selfThreadHandle);
@@ -719,8 +778,12 @@ BOOL RdpServer::peerLogon(freerdp_peer* peer, const SEC_WINNT_AUTH_IDENTITY* ide
         return TRUE;
     }
 
-    if (freerdp_settings_get_bool(peer->context->settings, FreeRDP_NlaSecurity)) {
-        qInfo() << "peerLogon: Connection authorized via NLA SAM database";
+    UINT32 selectedProtocol = freerdp_settings_get_uint32(peer->context->settings, FreeRDP_SelectedProtocol);
+    bool isNla = (selectedProtocol == 2 || selectedProtocol == 8);
+    if (automatic && isNla && peer->authenticated &&
+        freerdp_settings_get_bool(peer->context->settings, FreeRDP_NlaSecurity)) {
+        qInfo() << "peerLogon: Connection authorized via NLA SAM database (selectedProtocol:" << selectedProtocol << ")";
+        server->m_consecutiveAuthFailures = 0;
         ctx->authenticated = true;
         return TRUE;
     }
@@ -736,37 +799,32 @@ BOOL RdpServer::peerLogon(freerdp_peer* peer, const SEC_WINNT_AUTH_IDENTITY* ide
     QString username;
     QString password;
     if (identity->User && identity->UserLength > 0) {
-        username = decodeCredential(reinterpret_cast<const char*>(identity->User), identity->UserLength, isUnicode);
+        username = AuthManager::decodeCredential(reinterpret_cast<const char*>(identity->User),
+                                                 static_cast<int>(identity->UserLength), isUnicode);
     }
     if (identity->Password && identity->PasswordLength > 0) {
-        password = decodeCredential(reinterpret_cast<const char*>(identity->Password), identity->PasswordLength, isUnicode);
+        password = AuthManager::decodeCredential(reinterpret_cast<const char*>(identity->Password),
+                                                 static_cast<int>(identity->PasswordLength), isUnicode);
     }
 
-    if (username.contains('\\')) {
-        username = username.section('\\', -1);
-    }
-    if (username.contains('@')) {
-        username = username.section('@', 0, 0);
-    }
-
-    if (username.isEmpty()) {
-        username = qEnvironmentVariable("USER");
-        if (username.isEmpty()) username = qEnvironmentVariable("LOGNAME");
-    }
+    username = AuthManager::normalizeUsername(username);
 
     if (password.isEmpty()) {
         qInfo() << "peerLogon: Password empty in early handshake, deferring to PostConnect";
         return TRUE;
     }
 
-    qInfo() << "peerLogon: authenticating user:" << username
-            << "(password length:" << password.length() << "automatic:" << automatic << ")";
+    qInfo() << "peerLogon: authenticating user:" << username << "(automatic:" << automatic << ")";
 
     bool authenticated = server->authenticateUser(username, password);
+    password.fill(QChar('\0'));
     if (authenticated) {
+        server->m_consecutiveAuthFailures = 0;
         ctx->authenticated = true;
         return TRUE;
     }
+    int failures = ++server->m_consecutiveAuthFailures;
+    Sleep(static_cast<DWORD>(std::min(failures * 250, 2000)));
     return FALSE;
 }
 
@@ -774,6 +832,11 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
 {
     MyPeerContext* ctx = reinterpret_cast<MyPeerContext*>(peer->context);
     RdpServer* server = ctx->server;
+
+    if (!ctx->authenticated && !AuthManager::isNoAuthEnabled()) {
+        qWarning() << "peerActivate: Rejecting unauthenticated peer!";
+        return FALSE;
+    }
 
     if (ctx->activated) {
         qInfo() << "peerActivate: Peer already activated, skipping re-initialization.";
@@ -818,10 +881,14 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
                 }
             }
         }
-        width = maxX - minX;
-        height = maxY - minY;
+        width = static_cast<UINT32>(maxX - minX);
+        height = static_cast<UINT32>(maxY - minY);
         qInfo() << "Unified multi-monitor bounding desktop:" << width << "x" << height;
     }
+
+    const QSize sanitizedSize = RdpServer::sanitizeDesktopSize(static_cast<int>(width), static_cast<int>(height));
+    width = static_cast<UINT32>(sanitizedSize.width());
+    height = static_cast<UINT32>(sanitizedSize.height());
 
     double effectiveScale = static_cast<double>(scale) / 100.0;
     bool envScaleOk = false;
@@ -870,6 +937,7 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
     }
 
     if (audioEnabled) {
+        server->cleanupRdpsnd();
         server->m_clientConfirmsBlocks = false;
         server->m_lastConfirmedBlock = 0;
         server->m_lastLeftSample = 0;
@@ -945,27 +1013,16 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
             break;
     }
 
-    uint32_t maxFps = 60;
-    if (qEnvironmentVariableIsSet("RDP_FPS")) {
-        bool ok = false;
-        int envFps = qEnvironmentVariableIntValue("RDP_FPS", &ok);
-        if (ok && envFps >= 10 && envFps <= 120) {
-            maxFps = envFps;
-            qInfo() << "Using user configured RDP_FPS:" << maxFps;
-        }
-    }
-
+    server->refreshEncodingEnvOverrides();
+    uint32_t maxFps = server->m_maxTargetFps.load();
     server->m_maxTargetFps = maxFps;
     targetFps = std::min(targetFps, maxFps);
     server->m_currentFps = targetFps;
 
-    if (qEnvironmentVariableIsSet("RDP_QUALITY")) {
-        bool ok = false;
-        int envQuality = qEnvironmentVariableIntValue("RDP_QUALITY", &ok);
-        if (ok && envQuality >= 10 && envQuality <= 100) {
-            targetQuality = envQuality;
-            qInfo() << "Using user configured RDP_QUALITY:" << targetQuality;
-        }
+    int envQuality = server->m_envQualityOverride.load();
+    if (envQuality >= 10 && envQuality <= 100) {
+        targetQuality = envQuality;
+        qInfo() << "Using user configured RDP_QUALITY:" << targetQuality;
     } else {
         targetQuality = 95;
     }
@@ -1014,47 +1071,38 @@ BOOL RdpServer::peerPostConnect(freerdp_peer* peer)
 
     UINT32 selectedProtocol = freerdp_settings_get_uint32(settings, FreeRDP_SelectedProtocol);
     bool isNla = (selectedProtocol == 2 || selectedProtocol == 8);
-    if (ctx->authenticated || (isNla && freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity))) {
-        qInfo() << "peerPostConnect: Peer authorized via NLA SAM database (selectedProtocol:" << selectedProtocol << ")";
+    if (ctx->authenticated || (isNla && peer->authenticated && freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity))) {
+        qInfo() << "peerPostConnect: Peer authorized (selectedProtocol:" << selectedProtocol << ")";
+        server->m_consecutiveAuthFailures = 0;
+        ctx->authenticated = true;
         return TRUE;
     }
 
     const char* u = freerdp_settings_get_string(settings, FreeRDP_Username);
     const char* p = freerdp_settings_get_string(settings, FreeRDP_Password);
 
-    QString username = u ? QString::fromUtf8(u) : QString();
+    QString username = AuthManager::normalizeUsername(u ? QString::fromUtf8(u) : QString());
     QString password = p ? QString::fromUtf8(p) : QString();
 
-    if (username.contains('\\')) {
-        username = username.section('\\', -1);
-    }
-    if (username.contains('@')) {
-        username = username.section('@', 0, 0);
-    }
+    if (username.isEmpty()) username = QStringLiteral("user");
 
-    if (username.isEmpty()) {
-        username = qEnvironmentVariable("USER");
-        if (username.isEmpty()) username = qEnvironmentVariable("LOGNAME");
-        if (username.isEmpty()) {
-            char* login = getlogin();
-            if (login) username = QString::fromUtf8(login);
-        }
-        if (username.isEmpty()) username = QStringLiteral("user");
-        qInfo() << "peerPostConnect: No username provided by client, defaulting to session user:" << username;
-    }
-
-    qInfo() << "peerPostConnect: verifying credentials for user:" << username
-            << "(password length:" << password.length() << ")";
+    qInfo() << "peerPostConnect: verifying credentials for user:" << username;
 
     bool authenticated = server->authenticateUser(username, password);
+    password.fill(QChar('\0'));
+    freerdp_settings_set_string(settings, FreeRDP_Password, nullptr);
     if (!authenticated) {
         qWarning() << "Authentication failed in PostConnect for user:" << username;
+        int failures = ++server->m_consecutiveAuthFailures;
+        Sleep(static_cast<DWORD>(std::min(failures * 250, 2000)));
         if (peer->context && peer->context->rdp) {
             freerdp_set_error_info(peer->context->rdp, ERRINFO_SERVER_FRESH_CREDENTIALS_REQUIRED);
         }
         return FALSE;
     }
 
+    server->m_consecutiveAuthFailures = 0;
+    ctx->authenticated = true;
     qInfo() << "PostConnect stage reached successfully and user authenticated";
     return TRUE;
 }
@@ -1083,6 +1131,22 @@ BOOL RdpServer::peerSynchronizeEvent(rdpInput* input, UINT32 flags)
     return TRUE;
 }
 
+static void emitStandardPointerButtons(RdpServer* server, UINT16 flags)
+{
+    if (flags & PTR_FLAGS_BUTTON1) {
+        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
+        emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_LEFT), state);
+    }
+    if (flags & PTR_FLAGS_BUTTON2) {
+        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
+        emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_RIGHT), state);
+    }
+    if (flags & PTR_FLAGS_BUTTON3) {
+        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
+        emit server->pointerButton(BTN_MIDDLE, state);
+    }
+}
+
 BOOL RdpServer::peerMouseEvent(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y)
 {
     MyPeerContext* ctx = reinterpret_cast<MyPeerContext*>(input->context);
@@ -1092,11 +1156,7 @@ BOOL RdpServer::peerMouseEvent(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y
     emit server->clientActivity();
 
     if (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)) {
-        int axis = flags & WheelRotationMask;
-        if (axis & PTR_FLAGS_WHEEL_NEGATIVE) {
-            axis = (~axis & WheelRotationMask) + 1;
-        }
-        int16_t rawDelta = (flags & PTR_FLAGS_WHEEL_NEGATIVE) ? -static_cast<int16_t>(axis) : static_cast<int16_t>(axis);
+        int16_t rawDelta = RdpServer::decodeWheelDelta(flags);
 
         if (rawDelta == 0) {
             return TRUE;
@@ -1119,18 +1179,7 @@ BOOL RdpServer::peerMouseEvent(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y
         emit server->pointerMotionAbsolute(static_cast<double>(x), static_cast<double>(y));
     }
 
-    if (flags & PTR_FLAGS_BUTTON1) {
-        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-        emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_LEFT), state);
-    }
-    if (flags & PTR_FLAGS_BUTTON2) {
-        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-        emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_RIGHT), state);
-    }
-    if (flags & PTR_FLAGS_BUTTON3) {
-        uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-        emit server->pointerButton(BTN_MIDDLE, state);
-    }
+    emitStandardPointerButtons(server, flags);
 
     return TRUE;
 }
@@ -1148,18 +1197,7 @@ BOOL RdpServer::peerRelMouseEvent(rdpInput* input, UINT16 flags, INT16 xDelta, I
     }
 
     if (flags & (PTR_FLAGS_BUTTON1 | PTR_FLAGS_BUTTON2 | PTR_FLAGS_BUTTON3)) {
-        if (flags & PTR_FLAGS_BUTTON1) {
-            uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-            emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_LEFT), state);
-        }
-        if (flags & PTR_FLAGS_BUTTON2) {
-            uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-            emit server->pointerButton(server->m_inputSettings.mapPointerButton(BTN_RIGHT), state);
-        }
-        if (flags & PTR_FLAGS_BUTTON3) {
-            uint state = (flags & PTR_FLAGS_DOWN) ? 1 : 0;
-            emit server->pointerButton(BTN_MIDDLE, state);
-        }
+        emitStandardPointerButtons(server, flags);
     }
     return TRUE;
 }
@@ -1233,13 +1271,11 @@ BOOL RdpServer::peerUnicodeKeyboardEvent(rdpInput* input, UINT16 flags, UINT16 c
         return TRUE;
     } else if (code >= 0xDC00 && code <= 0xDFFF) {
         // Low surrogate - combine with previously buffered high surrogate
-        if (ctx && ctx->highSurrogate >= 0xD800 && ctx->highSurrogate <= 0xDBFF) {
-            codepoint = 0x10000 + (((static_cast<uint32_t>(ctx->highSurrogate) - 0xD800) << 10) |
-                                  (static_cast<uint32_t>(code) - 0xDC00));
+        if (ctx) {
+            codepoint = RdpServer::assembleSurrogatePair(ctx->highSurrogate, code);
             ctx->highSurrogate = 0;
-        } else {
-            // Unpaired low surrogate - discard
-            if (ctx) ctx->highSurrogate = 0;
+        }
+        if (codepoint == 0) {
             return TRUE;
         }
     } else {
@@ -1289,52 +1325,58 @@ void RdpServer::onHostClipboardFilesChanged(const QStringList &filePaths)
 
 void RdpServer::onKlipperClipboardHistoryUpdated()
 {
-    QDBusInterface klipper("org.kde.klipper", "/klipper", "org.kde.klipper.klipper", QDBusConnection::sessionBus());
-    if (klipper.isValid()) {
-        QDBusReply<QString> reply = klipper.call("getClipboardContents");
-        if (reply.isValid()) {
-            QString text = reply.value().trimmed();
-            if (text.isEmpty()) return;
+    QDBusMessage msg = QDBusMessage::createMethodCall(
+        "org.kde.klipper", "/klipper", "org.kde.klipper.klipper", "getClipboardContents");
+    QDBusPendingCall pcall = QDBusConnection::sessionBus().asyncCall(msg);
+    auto *watcher = new QDBusPendingCallWatcher(pcall, this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        QDBusPendingReply<QString> reply = *w;
+        w->deleteLater();
+        if (!reply.isValid()) {
+            return;
+        }
+        QString text = reply.value().trimmed();
+        if (text.isEmpty()) return;
 
-            QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-            QStringList files;
-            bool allFiles = true;
+        // Only treat explicit file:// URIs in Klipper history as file clipboard items;
+        // plain file path strings (e.g. copied in a terminal) remain plain text.
+        QStringList lines = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QStringList files;
+        bool allFileUris = !lines.isEmpty();
 
-            for (QString line : lines) {
-                line = line.trimmed();
-                if (line.startsWith(QLatin1String("file://"))) {
-                    QString path = QUrl(line).toLocalFile();
-                    if (!path.isEmpty() && QFileInfo::exists(path)) {
-                        files.append(path);
-                        continue;
-                    }
-                } else if (line.startsWith(QLatin1Char('/')) && QFileInfo::exists(line)) {
-                    files.append(line);
+        for (QString line : lines) {
+            line = line.trimmed();
+            if (line.startsWith(QLatin1String("file://"))) {
+                QString path = QUrl(line).toLocalFile();
+                if (!path.isEmpty() && QFileInfo::exists(path)) {
+                    files.append(path);
                     continue;
                 }
-                allFiles = false;
-                break;
             }
-
-            if (allFiles && !files.isEmpty()) {
-                qInfo() << "Klipper contains files:" << files;
-                onHostClipboardFilesChanged(files);
-            } else {
-                onHostClipboardChanged(text);
-            }
+            allFileUris = false;
+            break;
         }
-    }
+
+        if (allFileUris && !files.isEmpty()) {
+            qInfo() << "Klipper contains files:" << files;
+            onHostClipboardFilesChanged(files);
+        } else {
+            onHostClipboardChanged(text);
+        }
+    });
 }
 
 void RdpServer::checkNetworkAdaptation()
 {
     int64_t rtt = m_lastRttMs.load();
-    if (rtt <= 0) {
+    uint32_t ackedFrameId = m_lastAckedFrameId.load();
+    if (rtt < 0 || ackedFrameId == 0 || ackedFrameId == m_lastAdaptedFrameId.load()) {
         return;
     }
+    m_lastAdaptedFrameId = ackedFrameId;
 
     int64_t smoothed = m_smoothedRttMs.load();
-    if (smoothed <= 0) {
+    if (smoothed < 0) {
         smoothed = rtt;
     } else {
         smoothed = (smoothed * 7 + rtt * 3) / 10;
@@ -1362,12 +1404,9 @@ void RdpServer::checkNetworkAdaptation()
     }
 
     targetFps = std::min(targetFps, m_maxTargetFps.load());
-    if (qEnvironmentVariableIsSet("RDP_QUALITY")) {
-        bool ok = false;
-        int envQuality = qEnvironmentVariableIntValue("RDP_QUALITY", &ok);
-        if (ok && envQuality >= 10 && envQuality <= 100) {
-            targetQuality = envQuality;
-        }
+    int envQuality = m_envQualityOverride.load();
+    if (envQuality >= 10 && envQuality <= 100) {
+        targetQuality = envQuality;
     }
 
     if (targetFps != m_currentFps.load() || targetQuality != m_currentQuality.load()) {
@@ -1434,12 +1473,11 @@ void RdpServer::rdpsnd_activated(RdpsndServerContext* context)
         }
     }
 
-    if (selectedIndex < 0 && context->num_client_formats > 0) {
-        selectedIndex = 0;
-        selectedRate = context->client_formats[0].nSamplesPerSec > 0 ? context->client_formats[0].nSamplesPerSec : 44100;
-    }
-
     if (selectedIndex >= 0) {
+        QMutexLocker locker(&server->m_audioMutex);
+        if (server->m_rdpsndContext != context) {
+            return;
+        }
         qInfo() << "Selecting audio format index:" << selectedIndex << "with sample rate:" << selectedRate;
 
         context->latency = 20;
@@ -1453,11 +1491,12 @@ void RdpServer::rdpsnd_activated(RdpsndServerContext* context)
 
         server->m_audioSampleRate = selectedRate;
         server->m_audioFramesSent = 0;
-        server->m_audioTimestamp = 0;
         server->m_audioReady = true;
 
         QMetaObject::invokeMethod(server, "audioConfigured", Qt::QueuedConnection,
                                   Q_ARG(uint32_t, selectedRate));
+    } else {
+        qWarning() << "RDPSND: Client did not advertise any compatible 16-bit stereo PCM format; disabling audio stream.";
     }
 }
 
@@ -1539,13 +1578,9 @@ void RdpServer::sendAudioSamples(const QByteArray &data)
 
 void RdpServer::updateCursorShape(const QImage &image, const QPoint &hotspot)
 {
-    freerdp_peer* peer = nullptr;
-    {
-        QMutexLocker locker(&m_peerMutex);
-        peer = m_activePeer;
-    }
-    if (peer) {
-        m_cursorManager.updateCursorShape(peer, image, hotspot);
+    QMutexLocker locker(&m_peerMutex);
+    if (m_activePeer) {
+        m_cursorManager.updateCursorShape(m_activePeer, image, hotspot);
     } else {
         qWarning() << "RdpServer::updateCursorShape: no active peer!";
     }

@@ -107,21 +107,29 @@ int main(int argc, char *argv[])
 {
     loadEnvironmentConfig();
 
-    if (qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
-        QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
-        if (runtimeDir.isEmpty()) {
-            runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
-        }
-        if (runtimeDir.isEmpty()) {
-            runtimeDir = QString("/run/user/%1").arg(getuid());
-        }
+    QString runtimeDir = qEnvironmentVariable("XDG_RUNTIME_DIR");
+    if (runtimeDir.isEmpty()) {
+        runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    }
+    if (runtimeDir.isEmpty()) {
+        runtimeDir = QString("/run/user/%1").arg(getuid());
+    }
+
+    QString currentWayland = qEnvironmentVariable("WAYLAND_DISPLAY");
+    bool waylandValid = !currentWayland.isEmpty() &&
+                        (QFile::exists(currentWayland) || QFile::exists(runtimeDir + "/" + currentWayland));
+    if (!waylandValid) {
         if (QFile::exists(runtimeDir + "/wayland-0")) {
             qputenv("WAYLAND_DISPLAY", "wayland-0");
         } else {
             QDir dir(runtimeDir);
-            QStringList sockets = dir.entryList(QStringList() << "wayland-*", QDir::System | QDir::Files);
-            if (!sockets.isEmpty()) {
-                qputenv("WAYLAND_DISPLAY", sockets.first().toUtf8());
+            QStringList sockets = dir.entryList(QStringList() << "wayland-*", QDir::System);
+            for (const QString &sock : sockets) {
+                if (!sock.endsWith(".lock")) {
+                    qInfo() << "Wayland socket auto-detection: selecting" << sock;
+                    qputenv("WAYLAND_DISPLAY", sock.toUtf8());
+                    break;
+                }
             }
         }
     }
@@ -430,9 +438,5 @@ int main(int argc, char *argv[])
     qInfo() << "wayRDP Server started and listening on port" << port;
 
     int ret = app.exec();
-    if (virtualDisplay) {
-        virtualDisplay->destroyDisplay();
-    }
-    server.stop();
     return ret;
 }

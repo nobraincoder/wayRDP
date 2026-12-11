@@ -185,7 +185,7 @@ RDP_PORT=3390
 # Hardware Video Encoder Backend (vaapi, nvenc, x264)
 RDP_ENCODER=vaapi
 
-# Video Codec Profile (h264_main, h264_baseline, vp8, vp9)
+# Video Codec Profile (h264_main, h264_baseline)
 # Default: h264_main (enables CABAC and 8x8 transforms for razor-sharp text on modern clients)
 RDP_CODEC=h264_main
 
@@ -326,7 +326,7 @@ Also verify that `kwin_wayland` is your active compositor (`echo $XDG_SESSION_TY
 
 - **Symptom:** During rapid client window resizing or bursty 60 FPS motion, the server log displays `Failed receiving filtered frame: Cannot allocate memory` and the video stream freezes or drops frames.
 - **Root Cause:** When `maxPendingFrames` is configured too low (e.g. ≤ 4), VA-API's internal GPU surface pool is exhausted during dynamic resolution changes before the client acknowledges preceding frames.
-- **Fix:** `wayrdp` allocates a bounded queue of **25 pending frames** (`m_stream->setMaxPendingFrames(25)`). This guarantees sufficient buffer headroom for the hardware encoder pipeline without introducing measurable latency.
+- **Fix:** `wayrdp` defaults to **8 pending frames** (`m_stream->setMaxPendingFrames(8)`, configurable via `RDP_MAX_PENDING_FRAMES=12+` for 4K/high-motion workloads). This balances low latency with sufficient buffer headroom for the hardware encoder pipeline.
 
 </details>
 
@@ -375,13 +375,9 @@ Also verify that `kwin_wayland` is your active compositor (`echo $XDG_SESSION_TY
 </details>
 
 <details>
-<summary><b>7. Forcing the Hardware VA-API Encoder (KPIPEWIRE_FORCE_ENCODER)</b></summary>
+<summary><b>7. Forcing the Hardware VA-API Encoder (RDP_ENCODER / KPIPEWIRE_FORCE_ENCODER)</b></summary>
 
-If KPipeWire's automatic encoder negotiation selects software `x264` instead of GPU acceleration, verify that `wayrdp.service` contains:
-```ini
-Environment=KPIPEWIRE_FORCE_ENCODER=h264_vaapi
-```
-This is included by default in the provided `wayrdp.service` unit.
+By default, `wayrdp` auto-detects NVIDIA (`h264_nvenc`), DRI render nodes (`h264_vaapi`), or falls back to `libx264`. If you want to force hardware VA-API explicitly, set `RDP_ENCODER=vaapi` in `~/.config/wayrdp.env` (which sets `KPIPEWIRE_FORCE_ENCODER=h264_vaapi` at startup).
 
 </details>
 

@@ -5,8 +5,14 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
+option(BUILD_TESTING "Build wayRDP unit tests" ON)
+include(CTest)
+
 # Find Qt6 components
-find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus Network Multimedia)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui DBus)
+if(BUILD_TESTING)
+    find_package(Qt6 REQUIRED COMPONENTS Test)
+endif()
 
 # Find KDE Frameworks components
 find_package(KF6GuiAddons REQUIRED)
@@ -59,9 +65,7 @@ check_cxx_source_compiles("
 unset(CMAKE_REQUIRED_INCLUDES)
 unset(CMAKE_REQUIRED_LIBRARIES)
 
-# Add source files
-set(SOURCES
-    src/core/main.cpp
+set(CORE_SOURCES
     src/core/RdpServer.cpp
     src/core/AuthManager.cpp
     src/core/RdpCursorManager.cpp
@@ -72,15 +76,13 @@ set(SOURCES
     src/display/KWinVirtualDisplay.cpp
     src/input/EiConnection.cpp
     src/video/PipeWireStreamController.cpp
-    src/video/CodecHooks.cpp
     src/audio/QtAudioController.cpp
     src/session/SessionLifecycleController.cpp
 )
 
-add_executable(wayrdp ${SOURCES})
-set_target_properties(wayrdp PROPERTIES ENABLE_EXPORTS ON)
+add_library(wayrdp_core STATIC ${CORE_SOURCES})
 
-target_include_directories(wayrdp PRIVATE
+target_include_directories(wayrdp_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${KPIPEWIRE_INCLUDE_DIR}
     ${KF6GUIADDONS_INCLUDE_DIR}
@@ -88,39 +90,59 @@ target_include_directories(wayrdp PRIVATE
     ${SPA_INCLUDE_DIRS}
 )
 
-target_link_libraries(wayrdp PRIVATE
+target_link_libraries(wayrdp_core PUBLIC
     Qt6::Core
     Qt6::Gui
     Qt6::DBus
-    Qt6::Network
-    Qt6::Multimedia
     KF6::GuiAddons
     PkgConfig::FREERDP
     PkgConfig::LIBEI
     PkgConfig::PIPEWIRE
     ${PAM_LIBRARY}
     ${CMAKE_DL_LIBS}
-    avcodec
-    avutil
     KPipeWire
     KPipeWireDmaBuf
     KPipeWireRecord
     crypto
     pulse
-    pulse-simple
     xkbcommon
 )
 
+target_compile_options(wayrdp_core PRIVATE -Wall -Wextra -Wpedantic)
+
 if(HAVE_LIBEI_TEXT)
-    target_compile_definitions(wayrdp PRIVATE HAVE_LIBEI_TEXT)
+    target_compile_definitions(wayrdp_core PUBLIC HAVE_LIBEI_TEXT)
 endif()
 
 if(HAVE_LIBEI_DISCONNECT)
-    target_compile_definitions(wayrdp PRIVATE HAVE_LIBEI_DISCONNECT)
+    target_compile_definitions(wayrdp_core PUBLIC HAVE_LIBEI_DISCONNECT)
 endif()
 
 if(HAVE_KPIPEWIRE_COLOR_RANGE)
-    target_compile_definitions(wayrdp PRIVATE HAVE_KPIPEWIRE_COLOR_RANGE)
+    target_compile_definitions(wayrdp_core PUBLIC HAVE_KPIPEWIRE_COLOR_RANGE)
 endif()
 
+add_executable(wayrdp
+    src/core/main.cpp
+    src/video/CodecHooks.cpp
+)
+set_target_properties(wayrdp PROPERTIES ENABLE_EXPORTS ON)
+target_compile_options(wayrdp PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(wayrdp PRIVATE
+    wayrdp_core
+    avcodec
+    avutil
+)
+
 install(TARGETS wayrdp DESTINATION bin)
+
+if(BUILD_TESTING)
+    add_executable(test_wayrdp tests/test_wayrdp.cpp)
+    target_compile_options(test_wayrdp PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(test_wayrdp PRIVATE
+        wayrdp_core
+        Qt6::Test
+    )
+    add_test(NAME wayrdp_unit_tests COMMAND test_wayrdp)
+    set_tests_properties(wayrdp_unit_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+endif()

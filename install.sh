@@ -71,8 +71,7 @@ echo "   Build completed successfully."
 # 3. Install binary to ~/.local/bin
 echo -e "\n-> Installing executable to ${BIN_INSTALL_DIR}..."
 mkdir -p "${BIN_INSTALL_DIR}"
-cp build/wayrdp "${BIN_INSTALL_DIR}/wayrdp"
-chmod +x "${BIN_INSTALL_DIR}/wayrdp"
+install -m 755 build/wayrdp "${BIN_INSTALL_DIR}/wayrdp"
 echo "   Installed ${BIN_INSTALL_DIR}/wayrdp"
 
 # 4. Install configuration file if not already present
@@ -106,7 +105,7 @@ RDP_WINDOWS_SCROLL_SCALE=0.5
 # Hardware Video Encoder Backend (vaapi, nvenc, x264)
 RDP_ENCODER=vaapi
 
-# Video Codec Profile (h264_main, h264_baseline, vp8, vp9)
+# Video Codec Profile (h264_main, h264_baseline)
 RDP_CODEC=h264_main
 
 # Video Encoding Quality (30 to 100)
