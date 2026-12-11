@@ -26,6 +26,10 @@ pkg_check_modules(FREERDP REQUIRED IMPORTED_TARGET freerdp3 freerdp-server3 winp
 pkg_check_modules(LIBEI REQUIRED IMPORTED_TARGET libei-1.0)
 pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 pkg_check_modules(SPA REQUIRED IMPORTED_TARGET libspa-0.2)
+pkg_check_modules(LIBAV REQUIRED IMPORTED_TARGET libavcodec libavutil)
+pkg_check_modules(LIBPULSE REQUIRED IMPORTED_TARGET libpulse)
+pkg_check_modules(XKBCOMMON REQUIRED IMPORTED_TARGET xkbcommon)
+pkg_check_modules(OPENSSL_CRYPTO REQUIRED IMPORTED_TARGET libcrypto)
 
 find_path(KPIPEWIRE_INCLUDE_DIR NAMES pipewirebaseencodedstream.h PATH_SUFFIXES KPipeWire)
 find_path(KF6GUIADDONS_INCLUDE_DIR NAMES KColorUtils PATH_SUFFIXES KF6/KGuiAddons)
@@ -103,9 +107,9 @@ target_link_libraries(wayrdp_core PUBLIC
     KPipeWire
     KPipeWireDmaBuf
     KPipeWireRecord
-    crypto
-    pulse
-    xkbcommon
+    PkgConfig::OPENSSL_CRYPTO
+    PkgConfig::LIBPULSE
+    PkgConfig::XKBCOMMON
 )
 
 target_compile_options(wayrdp_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -130,8 +134,7 @@ set_target_properties(wayrdp PROPERTIES ENABLE_EXPORTS ON)
 target_compile_options(wayrdp PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(wayrdp PRIVATE
     wayrdp_core
-    avcodec
-    avutil
+    PkgConfig::LIBAV
 )
 
 install(TARGETS wayrdp DESTINATION bin)

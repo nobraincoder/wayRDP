@@ -299,12 +299,13 @@ QString AuthManager::setupSamDatabase()
     samFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
 
     // NTLM hashes use UTF-16LE (NTOWFv1W), matching Windows mstsc CredSSP encoding.
+    // Pass non-const LPWSTR (.data()) for compatibility with WinPR < 3.16 (e.g., Debian 13 WinPR 3.15.0).
     const QStringList users = allowedUsernames();
     QVector<char16_t> passUtf16(rdpPassword.length());
     memcpy(passUtf16.data(), rdpPassword.utf16(), static_cast<size_t>(rdpPassword.length()) * sizeof(char16_t));
 
     BYTE hash[16] = {0};
-    BOOL hashOk = NTOWFv1W(reinterpret_cast<LPCWSTR>(passUtf16.constData()),
+    BOOL hashOk = NTOWFv1W(reinterpret_cast<LPWSTR>(passUtf16.data()),
                            static_cast<UINT32>(passUtf16.size() * sizeof(char16_t)), hash);
     if (!passUtf16.isEmpty()) {
         OPENSSL_cleanse(passUtf16.data(), static_cast<size_t>(passUtf16.size()) * sizeof(char16_t));
