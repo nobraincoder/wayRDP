@@ -168,18 +168,16 @@ void PipeWireStreamController::onStreamStarted(uint nodeId, int fd, const QSize 
     connect(m_stream, &PipeWireEncodedStream::errorFound, this, &PipeWireStreamController::onErrorFound);
 
     QString codec = qEnvironmentVariable("RDP_CODEC").trimmed().toLower();
-    if (codec == "h264_main" || codec == "main") {
-        m_stream->setEncoder(PipeWireBaseEncodedStream::H264Main);
-        qInfo() << "PipeWireStreamController: Using H264Main profile";
-    } else if (codec == "vp8") {
-        m_stream->setEncoder(PipeWireBaseEncodedStream::VP8);
-        qInfo() << "PipeWireStreamController: Using VP8 codec";
-    } else if (codec == "vp9") {
-        m_stream->setEncoder(PipeWireBaseEncodedStream::VP9);
-        qInfo() << "PipeWireStreamController: Using VP9 codec";
-    } else {
+    if (codec == "h264_baseline" || codec == "baseline") {
         m_stream->setEncoder(PipeWireBaseEncodedStream::H264Baseline);
         qInfo() << "PipeWireStreamController: Using H264Baseline profile for minimal latency and universal compatibility";
+    } else if (codec.isEmpty() || codec == "h264_main" || codec == "main") {
+        m_stream->setEncoder(PipeWireBaseEncodedStream::H264Main);
+        qInfo() << "PipeWireStreamController: Using H264Main profile (CABAC & 8x8 transforms)";
+    } else {
+        qWarning() << "PipeWireStreamController: Unsupported RDP_CODEC '" << codec
+                   << "' (RDPGFX requires H.264); defaulting to H264Main";
+        m_stream->setEncoder(PipeWireBaseEncodedStream::H264Main);
     }
 
     QString pref = qEnvironmentVariable("RDP_ENCODER_PREFERENCE").trimmed().toLower();

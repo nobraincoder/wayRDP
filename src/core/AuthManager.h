@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QByteArray>
 #include <QString>
+#include <QStringList>
 
 class AuthManager
 {
@@ -19,4 +21,16 @@ public:
 
     // Remove temporary SAM database file
     static void cleanupSamDatabase(QString& samFilePath);
+
+    // Allowed local/configured usernames for SAM & RDP_PASSWORD validation
+    static QStringList allowedUsernames();
+
+    // Strip DOMAIN\ prefix or @domain suffix and default to local session user if empty
+    static QString normalizeUsername(const QString& rawUsername);
+
+    // Decode FreeRDP SEC_WINNT_AUTH_IDENTITY credential buffers safely
+    static QString decodeCredential(const char* data, int length, bool unicode);
+
+    // Constant-time byte comparison for secrets
+    static bool constantTimeEquals(const QByteArray& a, const QByteArray& b);
 };

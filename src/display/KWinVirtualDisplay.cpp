@@ -53,6 +53,16 @@ KWinVirtualDisplay::KWinVirtualDisplay(QObject *parent)
 {
     qDBusRegisterMetaType<PortalStream>();
     qDBusRegisterMetaType<QList<PortalStream>>();
+
+    m_portalTimeoutTimer = new QTimer(this);
+    m_portalTimeoutTimer->setSingleShot(true);
+    m_portalTimeoutTimer->setInterval(15000);
+    connect(m_portalTimeoutTimer, &QTimer::timeout, this, [this]() {
+        if (!m_displayActive && (!m_currentRequestPath.path().isEmpty() || !m_sessionPath.isEmpty())) {
+            qWarning() << "KWinVirtualDisplay: Portal D-Bus handshake timed out after 15s; resetting state";
+            destroyDisplay();
+        }
+    });
 }
 
 KWinVirtualDisplay::~KWinVirtualDisplay()
@@ -72,6 +82,10 @@ bool KWinVirtualDisplay::createDisplay(const QString& name, const QSize& size, d
     m_displayName = name;
     m_requestedSize = size;
     m_requestedScale = scale;
+
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->start();
+    }
 
     qInfo() << "Initiating Portal session for virtual output:" << name << "with size:" << size << "scale:" << scale;
 
@@ -147,6 +161,9 @@ void KWinVirtualDisplay::onCreateSessionResponse(uint code, const QVariantMap &r
         return;
     }
 
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->start();
+    }
     m_sessionPath = results.value("session_handle").toString();
     qInfo() << "Session created successfully with path:" << m_sessionPath;
 
@@ -239,6 +256,9 @@ void KWinVirtualDisplay::onSelectDevicesResponse(uint code, const QVariantMap &r
     }
 
     qInfo() << "Devices selected successfully";
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->start();
+    }
 
     // Step 3: SelectSources
     QDBusMessage message = QDBusMessage::createMethodCall(
@@ -313,6 +333,9 @@ void KWinVirtualDisplay::onSelectSourcesResponse(uint code, const QVariantMap &r
     }
 
     qInfo() << "Sources selected successfully";
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->start();
+    }
 
     // Step 4: Start
     QDBusMessage message = QDBusMessage::createMethodCall(
@@ -414,6 +437,9 @@ void KWinVirtualDisplay::onStartResponse(uint code, const QVariantMap &results, 
         settings.sync();
     }
 
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->stop();
+    }
     m_displayActive = true;
 
     // Connect to low-latency libei EIS input engine
@@ -585,6 +611,7 @@ void KWinVirtualDisplay::setupVirtualDisplayResolution()
         QJsonArray outputs = root.value("outputs").toArray();
         QString virtualOutputName;
         int virtualOutputId = 0;
+        bool matchedOwnedVirtual = false;
         QString currentPrimaryOutput;
         int currentPrimaryOutputId = 0;
         QJsonObject virtualOutputObj;
@@ -595,11 +622,19 @@ void KWinVirtualDisplay::setupVirtualDisplayResolution()
             int id = outObj.value("id").toInt(0);
             bool connected = outObj.value("connected").toBool(true);
             bool isVirtual = name.contains("VIRTUAL", Qt::CaseInsensitive);
+            bool isOwnedVirtual = isVirtual &&
+                (name.contains("org.kde.krdpserver", Qt::CaseInsensitive) ||
+                 (!m_streamMappingId.isEmpty() && name.contains(m_streamMappingId, Qt::CaseInsensitive)));
 
             if (isVirtual && connected) {
-                virtualOutputName = name;
-                virtualOutputId = id;
-                virtualOutputObj = outObj;
+                if (isOwnedVirtual || !matchedOwnedVirtual) {
+                    virtualOutputName = name;
+                    virtualOutputId = id;
+                    virtualOutputObj = outObj;
+                    if (isOwnedVirtual) {
+                        matchedOwnedVirtual = true;
+                    }
+                }
             } else if (!isVirtual && connected) {
                 if (currentPrimaryOutput.isEmpty() || outObj.value("priority").toInt(0) == 1) {
                     currentPrimaryOutput = name;
@@ -844,6 +879,10 @@ void KWinVirtualDisplay::setupVirtualDisplayResolution()
 
 void KWinVirtualDisplay::destroyDisplay()
 {
+    if (m_portalTimeoutTimer) {
+        m_portalTimeoutTimer->stop();
+    }
+
     if (!m_currentRequestPath.path().isEmpty()) {
         QDBusMessage cancelMessage = QDBusMessage::createMethodCall(
             "org.freedesktop.portal.Desktop",
@@ -878,10 +917,12 @@ void KWinVirtualDisplay::destroyDisplay()
     if (!m_originalPrimaryOutput.isEmpty()) {
         qInfo() << "Restoring primary output priority to:" << m_originalPrimaryOutput;
         QProcessEnvironment env = getKScreenEnvironment();
-        QProcess* restoreProc = new QProcess(this);
-        restoreProc->setProcessEnvironment(env);
-        restoreProc->start("kscreen-doctor", QStringList() << QString("output.%1.priority.1").arg(m_originalPrimaryOutput));
-        connect(restoreProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), restoreProc, &QProcess::deleteLater);
+        QProcess restoreProc;
+        restoreProc.setProcessEnvironment(env);
+        restoreProc.start("kscreen-doctor", QStringList() << QString("output.%1.priority.1").arg(m_originalPrimaryOutput));
+        if (!restoreProc.waitForFinished(1000)) {
+            qWarning() << "Timed out waiting for kscreen-doctor primary output restore";
+        }
         m_originalPrimaryOutput.clear();
     }
 
@@ -918,6 +959,8 @@ void KWinVirtualDisplay::onClientDisconnected()
     m_eiConnection.reset();
     m_accumulatedX = 0.0;
     m_accumulatedY = 0.0;
+    m_lastPointerX = -1.0;
+    m_lastPointerY = -1.0;
     destroyDisplay();
 }
 
@@ -986,7 +1029,7 @@ void KWinVirtualDisplay::sendPointerMotionAbsolute(double x, double y)
     m_lastPointerY = y;
 
     if (m_eiConnection && m_eiConnection->hasPointer()) {
-        m_eiConnection->sendPointerMotionAbsolute(x, y, m_requestedSize, m_streamMappingId);
+        m_eiConnection->sendPointerMotionAbsolute(x, y, m_requestedSize, m_streamMappingId, m_requestedScale);
         return;
     }
 
@@ -1240,7 +1283,7 @@ void KWinVirtualDisplay::sendKeyboardKeysym(int keysym, uint state)
     if (m_sessionPath.isEmpty() || !m_displayActive)
         return;
 
-    if (m_eiConnection && m_eiConnection->hasKeyboard()) {
+    if (m_eiConnection && m_eiConnection->hasText()) {
         m_eiConnection->sendKeyboardKeysym(keysym, state);
         return;
     }

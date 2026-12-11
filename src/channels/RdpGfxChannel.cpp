@@ -105,6 +105,8 @@ void RdpGfxChannel::close()
     {
         std::lock_guard<std::mutex> lock(m_frameQueueMutex);
         m_frameQueue.clear();
+        m_overflowTimestamps.clear();
+        m_waitingForKeyFrame = false;
     }
     {
         std::lock_guard<std::mutex> lock(m_pendingFramesMutex);
@@ -112,9 +114,6 @@ void RdpGfxChannel::close()
         m_pendingFrameTimestamps.clear();
     }
     m_frameQueueCond.notify_all();
-
-    m_waitingForKeyFrame = false;
-    m_droppedFramesWaitingForKey = 0;
 }
 
 void RdpGfxChannel::setOutputSuppressed(bool suppressed)
@@ -131,13 +130,13 @@ void RdpGfxChannel::purgeStaleFrames()
     {
         std::lock_guard<std::mutex> lock(m_frameQueueMutex);
         m_frameQueue.clear();
+        m_waitingForKeyFrame = true;
+        {
+            std::lock_guard<std::mutex> pendingLock(m_pendingFramesMutex);
+            m_pendingFrames.clear();
+            m_pendingFrameTimestamps.clear();
+        }
     }
-    {
-        std::lock_guard<std::mutex> lock(m_pendingFramesMutex);
-        m_pendingFrames.clear();
-        m_pendingFrameTimestamps.clear();
-    }
-    m_waitingForKeyFrame = true;
     CodecHooks_requestKeyframe();
     m_frameQueueCond.notify_all();
     qInfo() << "RdpGfxChannel: Purged stale frame queue, waiting for clean IDR keyframe";
@@ -211,8 +210,10 @@ void RdpGfxChannel::resetSurface(UINT32 width, UINT32 height)
     m_surfaceWidth = width;
     m_surfaceHeight = height;
     m_gfxReady = true;
-    m_waitingForKeyFrame = true;
-    m_droppedFramesWaitingForKey = 0;
+    {
+        std::lock_guard<std::mutex> qlock(m_frameQueueMutex);
+        m_waitingForKeyFrame = true;
+    }
     CodecHooks_requestKeyframe();
 
     qInfo() << "RdpGfxChannel: Surface configured successfully for" << width << "x" << height;
@@ -224,28 +225,28 @@ void RdpGfxChannel::sendFrame(const QByteArray &data, bool isKeyFrame)
         return;
     }
 
-    if (m_waitingForKeyFrame) {
-        if (!isKeyFrame) {
-            return;
-        }
-        m_waitingForKeyFrame = false;
-        qInfo() << "RdpGfxChannel: Received clean IDR keyframe after surface reset! Resuming video output.";
-    }
-
     const size_t frameHash = qHashBits(data.constData(), data.size());
 
     {
         std::lock_guard<std::mutex> lock(m_frameQueueMutex);
 
+        if (m_waitingForKeyFrame) {
+            if (!isKeyFrame) {
+                return;
+            }
+            m_waitingForKeyFrame = false;
+            qInfo() << "RdpGfxChannel: Received clean IDR keyframe after surface reset! Resuming video output.";
+        }
+
         // Hot-path optimization: identical back-to-back frames are a common artifact when the
         // desktop is static or the encoder is briefly repeating the same frame. Dropping those
         // duplicates reduces queue pressure without affecting correctness.
-        // Fast hash and size comparison avoids expensive byte-by-byte memcmp on large video payloads under lock.
         if (!m_frameQueue.empty()) {
             const QueuedVideoFrame &last = m_frameQueue.back();
             if (last.isKeyFrame == isKeyFrame &&
                 last.data.size() == data.size() &&
-                last.hash == frameHash) {
+                last.hash == frameHash &&
+                last.data == data) {
                 return;
             }
         }
@@ -271,8 +272,8 @@ void RdpGfxChannel::sendFrame(const QByteArray &data, bool isKeyFrame)
 
             if (m_overflowTimestamps.size() >= 3) {
                 qWarning() << "RdpGfxChannel: Warning:" << m_overflowTimestamps.size()
-                           << "frame queue overflows in the last 60s. Network latency or encoder backpressure is high;"
-                           << "consider setting RDP_ENCODER_PREFERENCE=speed or increasing RDP_MAX_PENDING_FRAMES=12+";
+                           << "frame queue overflows in the last 60s. Network latency or client decode backpressure is high;"
+                           << "consider setting RDP_ENCODER_PREFERENCE=speed or lowering RDP_FPS / RDP_QUALITY";
             }
             return;
         }
@@ -359,7 +360,7 @@ bool RdpGfxChannel::hasInFlightCapacity()
         maxInFlight = 20;
     }
 
-    if (m_pendingFrames.size() < maxInFlight) {
+    if (static_cast<size_t>(m_pendingFrames.size()) < maxInFlight) {
         return true;
     }
     const auto now = std::chrono::steady_clock::now();
@@ -454,6 +455,9 @@ void RdpGfxChannel::submitFrame(const QueuedVideoFrame &frame)
         qWarning() << "RdpGfxChannel: StartFrame failed with error:" << result;
         std::lock_guard<std::mutex> lock(m_pendingFramesMutex);
         m_pendingFrames.remove(frameId);
+        if (!m_pendingFrameTimestamps.empty() && m_pendingFrameTimestamps.back().first == frameId) {
+            m_pendingFrameTimestamps.pop_back();
+        }
         return;
     }
     result = m_context->SurfaceCommand(m_context, &cmd);
@@ -503,8 +507,9 @@ UINT RdpGfxChannel::capsAdvertiseCallback(RdpgfxServerContext* context, const RD
         int priority = -1;
         switch (capsSet->version) {
             case RDPGFX_CAPVERSION_107:
-                // Cap at 10.6 for AVC420: 10.7 requires AVC444v2 which decoders reject when sent AVC420
-                continue;
+                // Prefer 10.6 over 10.7 for AVC420; only fall back to 10.7 if no lower AVC420 capSet is present
+                priority = 100;
+                break;
             case RDPGFX_CAPVERSION_106:
             case RDPGFX_CAPVERSION_106_ERR:
                 priority = 1006;
@@ -544,11 +549,8 @@ UINT RdpGfxChannel::capsAdvertiseCallback(RdpgfxServerContext* context, const RD
     }
 
     if (selectedVersion == 0) {
-        qWarning() << "RdpGfxChannel: Client does not support any AVC420 / H.264 profile!";
-        if (capsAdvertise->capsSetCount > 0) {
-            selectedVersion = capsAdvertise->capsSets[0].version;
-            selectedFlags = capsAdvertise->capsSets[0].flags;
-        }
+        qWarning() << "RdpGfxChannel: Client does not support AVC420 / H.264 (all capSets have AVC disabled or unsupported)!";
+        return CHANNEL_RC_OK;
     }
 
     RDPGFX_CAPS_CONFIRM_PDU confirm;
@@ -587,6 +589,7 @@ UINT RdpGfxChannel::capsAdvertiseCallback(RdpgfxServerContext* context, const RD
     }
 
     if (channel) {
+        QMutexLocker locker(&channel->m_mutex);
         channel->m_surfaceId = 0;
     }
     RDPGFX_CREATE_SURFACE_PDU createPdu;
@@ -614,6 +617,7 @@ UINT RdpGfxChannel::capsAdvertiseCallback(RdpgfxServerContext* context, const RD
     }
 
     if (channel) {
+        QMutexLocker locker(&channel->m_mutex);
         channel->m_hasActiveSurface = true;
         channel->m_surfaceWidth = width;
         channel->m_surfaceHeight = height;
@@ -624,66 +628,53 @@ UINT RdpGfxChannel::capsAdvertiseCallback(RdpgfxServerContext* context, const RD
     return CHANNEL_RC_OK;
 }
 
-UINT RdpGfxChannel::frameAcknowledgeCallback(RdpgfxServerContext* context, const RDPGFX_FRAME_ACKNOWLEDGE_PDU* frameAcknowledge)
+void RdpGfxChannel::handleFrameAcknowledge(uint32_t frameId)
 {
-    if (!context || !context->custom) return CHANNEL_RC_OK;
-    RdpGfxChannel* channel = static_cast<RdpGfxChannel*>(context->custom);
-
     int64_t rttMs = 0;
-    channel->m_lastAckedFrameId = frameAcknowledge->frameId;
+    bool hasRttSample = false;
+    m_lastAckedFrameId = frameId;
     {
-        std::lock_guard<std::mutex> lock(channel->m_pendingFramesMutex);
+        std::lock_guard<std::mutex> lock(m_pendingFramesMutex);
         // Cumulative ACK: prune all pending frame IDs <= acknowledged frameId (MS-RDPEGFX 3.2.5.1)
-        auto it = channel->m_pendingFrames.begin();
-        while (it != channel->m_pendingFrames.end()) {
-            if (*it <= frameAcknowledge->frameId) {
-                it = channel->m_pendingFrames.erase(it);
+        auto it = m_pendingFrames.begin();
+        while (it != m_pendingFrames.end()) {
+            if (*it <= frameId) {
+                it = m_pendingFrames.erase(it);
             } else {
                 ++it;
             }
         }
-        while (!channel->m_pendingFrameTimestamps.empty() &&
-               channel->m_pendingFrameTimestamps.front().first <= frameAcknowledge->frameId) {
-            auto sentTime = channel->m_pendingFrameTimestamps.front().second;
+        while (!m_pendingFrameTimestamps.empty() &&
+               m_pendingFrameTimestamps.front().first <= frameId) {
+            auto sentTime = m_pendingFrameTimestamps.front().second;
             auto now = std::chrono::steady_clock::now();
             rttMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sentTime).count();
-            channel->m_lastRttMs = rttMs;
-            channel->m_pendingFrameTimestamps.pop_front();
+            m_lastRttMs = rttMs;
+            hasRttSample = true;
+            m_pendingFrameTimestamps.pop_front();
         }
     }
-    channel->m_frameQueueCond.notify_one();
-    emit channel->frameAcknowledged(frameAcknowledge->frameId, rttMs);
+    {
+        std::lock_guard<std::mutex> qlock(m_frameQueueMutex);
+        m_frameQueueCond.notify_one();
+    }
+    if (hasRttSample) {
+        emit frameAcknowledged(frameId, rttMs);
+    } else {
+        emit frameAcknowledged(frameId, -1);
+    }
+}
+
+UINT RdpGfxChannel::frameAcknowledgeCallback(RdpgfxServerContext* context, const RDPGFX_FRAME_ACKNOWLEDGE_PDU* frameAcknowledge)
+{
+    if (!context || !context->custom || !frameAcknowledge) return CHANNEL_RC_OK;
+    static_cast<RdpGfxChannel*>(context->custom)->handleFrameAcknowledge(frameAcknowledge->frameId);
     return CHANNEL_RC_OK;
 }
 
 UINT RdpGfxChannel::qoeFrameAcknowledgeCallback(RdpgfxServerContext* context, const RDPGFX_QOE_FRAME_ACKNOWLEDGE_PDU* qoeFrameAcknowledge)
 {
-    if (!context || !context->custom) return CHANNEL_RC_OK;
-    RdpGfxChannel* channel = static_cast<RdpGfxChannel*>(context->custom);
-
-    int64_t rttMs = 0;
-    channel->m_lastAckedFrameId = qoeFrameAcknowledge->frameId;
-    {
-        std::lock_guard<std::mutex> lock(channel->m_pendingFramesMutex);
-        // Cumulative ACK: prune all pending frame IDs <= acknowledged frameId (MS-RDPEGFX 3.2.5.1)
-        auto it = channel->m_pendingFrames.begin();
-        while (it != channel->m_pendingFrames.end()) {
-            if (*it <= qoeFrameAcknowledge->frameId) {
-                it = channel->m_pendingFrames.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        while (!channel->m_pendingFrameTimestamps.empty() &&
-               channel->m_pendingFrameTimestamps.front().first <= qoeFrameAcknowledge->frameId) {
-            auto sentTime = channel->m_pendingFrameTimestamps.front().second;
-            auto now = std::chrono::steady_clock::now();
-            rttMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - sentTime).count();
-            channel->m_lastRttMs = rttMs;
-            channel->m_pendingFrameTimestamps.pop_front();
-        }
-    }
-    channel->m_frameQueueCond.notify_one();
-    emit channel->frameAcknowledged(qoeFrameAcknowledge->frameId, rttMs);
+    if (!context || !context->custom || !qoeFrameAcknowledge) return CHANNEL_RC_OK;
+    static_cast<RdpGfxChannel*>(context->custom)->handleFrameAcknowledge(qoeFrameAcknowledge->frameId);
     return CHANNEL_RC_OK;
 }

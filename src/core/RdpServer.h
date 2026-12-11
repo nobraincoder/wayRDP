@@ -51,6 +51,11 @@ public:
 
     bool authenticateUser(const QString& username, const QString& password);
 
+    // Pure helpers (exposed for unit testing)
+    static int16_t decodeWheelDelta(UINT16 flags);
+    static uint32_t assembleSurrogatePair(uint16_t highSurrogate, uint16_t lowSurrogate);
+    static QSize sanitizeDesktopSize(int width, int height);
+
 public slots:
     void sendVideoFrame(const QByteArray &data, bool isKeyFrame);
     void sendAudioSamples(const QByteArray &data);
@@ -107,11 +112,16 @@ private:
     static void rdpsnd_activated(RdpsndServerContext* context);
     static UINT rdpsnd_confirm_block(RdpsndServerContext* context, BYTE confirmBlockNum, UINT16 wtimestamp);
 
+    void cleanupRdpsnd();
+    void releasePressedKeys();
+    void refreshEncodingEnvOverrides();
+
     QString m_samFilePath;
     freerdp_listener* m_listener{nullptr};
     HANDLE m_listenerThread{nullptr};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_peerStopRequested{false};
+    std::atomic<int> m_consecutiveAuthFailures{0};
 
 public:
     RdpGfxChannel m_gfxChannel;
@@ -123,7 +133,6 @@ public:
     HANDLE m_activePeerThread{nullptr};
     QMutex m_peerMutex;
     QMutex m_audioMutex;
-    UINT16 m_audioTimestamp{0};
     std::atomic<bool> m_audioReady{false};
     std::atomic<bool> m_clientConfirmsBlocks{false};
     std::atomic<uint8_t> m_lastConfirmedBlock{0};
@@ -136,17 +145,17 @@ public:
     std::atomic<double> m_clientScale{1.0};
     std::atomic<uint32_t> m_lastSentFrameId{0};
     std::atomic<uint32_t> m_lastAckedFrameId{0};
-    std::atomic<int64_t> m_lastRttMs{0};
+    std::atomic<uint32_t> m_lastAdaptedFrameId{0};
+    std::atomic<int64_t> m_lastRttMs{-1};
     QTimer* m_networkAdaptTimer{nullptr};
     std::atomic<uint32_t> m_currentFps{60};
     std::atomic<uint32_t> m_maxTargetFps{60};
     std::atomic<int> m_currentQuality{95};
-    std::atomic<int64_t> m_smoothedRttMs{0};
+    std::atomic<int> m_envQualityOverride{-1};
+    std::atomic<int64_t> m_smoothedRttMs{-1};
 
     QSet<quint32> m_pressedKeys;
     QMutex m_pressedKeysMutex;
-    double m_scrollAccumulatorX{0.0};
-    double m_scrollAccumulatorY{0.0};
     SystemInputSettings m_inputSettings;
 };
 

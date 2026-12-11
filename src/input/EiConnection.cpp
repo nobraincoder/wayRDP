@@ -84,6 +84,7 @@ EiConnection::EiConnection(int fd, QObject *parent)
 
 EiConnection::~EiConnection()
 {
+    m_eisNotifier.reset();
     if (!m_ei) {
         return;
     }
@@ -112,6 +113,11 @@ bool EiConnection::hasKeyboard() const
     return (m_ei != nullptr && (m_keyboardDevice != nullptr || m_textDevice != nullptr));
 }
 
+bool EiConnection::hasText() const
+{
+    return (m_ei != nullptr && m_textDevice != nullptr);
+}
+
 EisPointerDevice *EiConnection::findPointerDeviceWithCapability(uint32_t capability)
 {
     for (auto it = m_pointerDevices.rbegin(); it != m_pointerDevices.rend(); ++it) {
@@ -122,7 +128,8 @@ EisPointerDevice *EiConnection::findPointerDeviceWithCapability(uint32_t capabil
     return nullptr;
 }
 
-void EiConnection::sendPointerMotionAbsolute(double x, double y, const QSize &streamSize, const QString &mappingId)
+void EiConnection::sendPointerMotionAbsolute(double x, double y, const QSize &streamSize,
+                                             const QString &mappingId, double scale)
 {
     if (!m_ei || m_pointerDevices.empty() || streamSize.isEmpty()) {
         return;
@@ -156,7 +163,7 @@ void EiConnection::sendPointerMotionAbsolute(double x, double y, const QSize &st
     m_lastActivePointerDevice = pointerDevice;
 
     QPointF devicePosition;
-    if (mappedRegion.has_value()) {
+    if (mappedRegion.has_value() && mappedRegion->rect.width() > 0.5 && mappedRegion->rect.height() > 0.5) {
         const auto &region = *mappedRegion;
         double normX = x / streamSize.width();
         double normY = y / streamSize.height();
@@ -169,7 +176,9 @@ void EiConnection::sendPointerMotionAbsolute(double x, double y, const QSize &st
         devicePosition.setX(std::clamp(devicePosition.x(), region.rect.x(), maxX));
         devicePosition.setY(std::clamp(devicePosition.y(), region.rect.y(), maxY));
     } else {
-        devicePosition = QPointF(x, y);
+        double logicalX = (scale > 0.0) ? (x / scale) : x;
+        double logicalY = (scale > 0.0) ? (y / scale) : y;
+        devicePosition = QPointF(logicalX, logicalY);
     }
 
     ei_device_pointer_motion_absolute(pointerDevice->device(), devicePosition.x(), devicePosition.y());

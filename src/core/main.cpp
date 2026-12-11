@@ -430,9 +430,5 @@ int main(int argc, char *argv[])
     qInfo() << "wayRDP Server started and listening on port" << port;
 
     int ret = app.exec();
-    if (virtualDisplay) {
-        virtualDisplay->destroyDisplay();
-    }
-    server.stop();
     return ret;
 }

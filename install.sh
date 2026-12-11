@@ -106,7 +106,7 @@ RDP_WINDOWS_SCROLL_SCALE=0.5
 # Hardware Video Encoder Backend (vaapi, nvenc, x264)
 RDP_ENCODER=vaapi
 
-# Video Codec Profile (h264_main, h264_baseline, vp8, vp9)
+# Video Codec Profile (h264_main, h264_baseline)
 RDP_CODEC=h264_main
 
 # Video Encoding Quality (30 to 100)

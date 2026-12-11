@@ -84,14 +84,15 @@ private:
     // Generation-based resolution debouncing
     uint64_t m_resolutionGeneration{0};
     QTimer *m_resolutionDebounceTimer{nullptr};
+    QTimer *m_portalTimeoutTimer{nullptr};
 
     // Screen lock state and nudge timer management
     bool m_isScreenLocked{false};
     QList<QTimer*> m_nudgeTimers;
 
     // Last known pointer position for post-action repaint nudges
-    double m_lastPointerX{0.0};
-    double m_lastPointerY{0.0};
+    double m_lastPointerX{-1.0};
+    double m_lastPointerY{-1.0};
 };
 
 #endif // KWINVIRTUALDISPLAY_H
