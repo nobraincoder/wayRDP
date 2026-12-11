@@ -1,7 +1,6 @@
 #include "channels/RdpGfxChannel.h"
 #include "video/CodecHooks.h"
 #include <QDebug>
-#include <QDateTime>
 #include <winpr/wtsapi.h>
 
 RdpGfxChannel::RdpGfxChannel(QObject *parent)
@@ -225,8 +224,6 @@ void RdpGfxChannel::sendFrame(const QByteArray &data, bool isKeyFrame)
         return;
     }
 
-    const size_t frameHash = qHashBits(data.constData(), data.size());
-
     {
         std::lock_guard<std::mutex> lock(m_frameQueueMutex);
 
@@ -239,13 +236,12 @@ void RdpGfxChannel::sendFrame(const QByteArray &data, bool isKeyFrame)
         }
 
         // Hot-path optimization: identical back-to-back frames are a common artifact when the
-        // desktop is static or the encoder is briefly repeating the same frame. Dropping those
-        // duplicates reduces queue pressure without affecting correctness.
+        // desktop is static or the encoder is briefly repeating the same frame. QByteArray::operator==
+        // already compares size/data pointer first and memcmps lazily, avoiding an unconditional full-frame hash.
         if (!m_frameQueue.empty()) {
             const QueuedVideoFrame &last = m_frameQueue.back();
             if (last.isKeyFrame == isKeyFrame &&
                 last.data.size() == data.size() &&
-                last.hash == frameHash &&
                 last.data == data) {
                 return;
             }
@@ -277,7 +273,7 @@ void RdpGfxChannel::sendFrame(const QByteArray &data, bool isKeyFrame)
             }
             return;
         }
-        m_frameQueue.push_back({data, isKeyFrame, frameHash});
+        m_frameQueue.push_back({data, isKeyFrame});
     }
     m_frameQueueCond.notify_one();
 }
@@ -365,13 +361,22 @@ bool RdpGfxChannel::hasInFlightCapacity()
     }
     const auto now = std::chrono::steady_clock::now();
     int64_t timeoutMs = std::max<int64_t>(120, rtt * 2);
-    if (!m_pendingFrameTimestamps.empty() &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - m_pendingFrameTimestamps.front().second).count() > timeoutMs) {
-        m_pendingFrames.clear();
-        m_pendingFrameTimestamps.clear();
-        return true;
+    while (!m_pendingFrameTimestamps.empty() &&
+           std::chrono::duration_cast<std::chrono::milliseconds>(now - m_pendingFrameTimestamps.front().second).count() > timeoutMs) {
+        m_pendingFrames.remove(m_pendingFrameTimestamps.front().first);
+        m_pendingFrameTimestamps.pop_front();
     }
-    return false;
+    return static_cast<size_t>(m_pendingFrames.size()) < maxInFlight;
+}
+
+UINT32 RdpGfxChannel::encodeTimestamp(uint64_t monotonicMs)
+{
+    const uint64_t dayMs = monotonicMs % 86400000ULL;
+    const uint32_t hour = static_cast<uint32_t>((dayMs / 3600000ULL) % 24ULL);
+    const uint32_t minute = static_cast<uint32_t>((dayMs / 60000ULL) % 60ULL);
+    const uint32_t second = static_cast<uint32_t>((dayMs / 1000ULL) % 60ULL);
+    const uint32_t msec = static_cast<uint32_t>(dayMs % 1000ULL);
+    return (hour << 22) | (minute << 16) | (second << 10) | msec;
 }
 
 void RdpGfxChannel::submitFrame(const QueuedVideoFrame &frame)
@@ -390,8 +395,10 @@ void RdpGfxChannel::submitFrame(const QueuedVideoFrame &frame)
     UINT32 width = (m_surfaceWidth > 0) ? m_surfaceWidth : freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
     UINT32 height = (m_surfaceHeight > 0) ? m_surfaceHeight : freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 
-    const auto now = QDateTime::currentDateTimeUtc().time();
-    UINT32 timestamp = (now.hour() << 22) | (now.minute() << 16) | (now.second() << 10) | now.msec();
+    const uint64_t monotonicMs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    const UINT32 timestamp = encodeTimestamp(monotonicMs);
 
     const auto frameId = m_frameId++;
     m_lastSentFrameId = frameId;

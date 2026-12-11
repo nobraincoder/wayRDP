@@ -9,6 +9,9 @@
 #include <atomic>
 #include <cstring>
 #include <linux/input-event-codes.h>
+#include <freerdp/codec/audio.h>
+#include <freerdp/server/rdpsnd.h>
+#include <freerdp/settings.h>
 #include <winpr/ntlm.h>
 
 #include "core/AuthManager.h"
@@ -20,6 +23,38 @@
 #include "video/CodecHooks.h"
 
 static std::atomic<int> g_keyframeRequestCount{0};
+
+struct MockPointerCounters {
+    int newCalls{0};
+    int cachedCalls{0};
+    int systemCalls{0};
+    UINT32 lastCacheIndex{0};
+};
+static MockPointerCounters g_mockPointerCounters;
+
+static BOOL mockPointerNew(rdpContext*, const POINTER_NEW_UPDATE* update)
+{
+    g_mockPointerCounters.newCalls++;
+    if (update) {
+        g_mockPointerCounters.lastCacheIndex = update->colorPtrAttr.cacheIndex;
+    }
+    return TRUE;
+}
+
+static BOOL mockPointerCached(rdpContext*, const POINTER_CACHED_UPDATE* update)
+{
+    g_mockPointerCounters.cachedCalls++;
+    if (update) {
+        g_mockPointerCounters.lastCacheIndex = update->cacheIndex;
+    }
+    return TRUE;
+}
+
+static BOOL mockPointerSystem(rdpContext*, const POINTER_SYSTEM_UPDATE*)
+{
+    g_mockPointerCounters.systemCalls++;
+    return TRUE;
+}
 
 extern "C" void CodecHooks_requestKeyframe(void)
 {
@@ -249,16 +284,153 @@ private slots:
 
     void testGfxChannelQueueAndPurge()
     {
+        QCOMPARE(RdpGfxChannel::encodeTimestamp(0), 0u);
+        const uint64_t tMs = (14ULL * 3600000ULL) + (35ULL * 60000ULL) + (42ULL * 1000ULL) + 789ULL;
+        const UINT32 expectedTs = (14u << 22) | (35u << 16) | (42u << 10) | 789u;
+        QCOMPARE(RdpGfxChannel::encodeTimestamp(tMs), expectedTs);
+        QCOMPARE(RdpGfxChannel::encodeTimestamp(86400000ULL), 0u);
+
         RdpGfxChannel gfx;
+        gfx.stopSubmissionThread();
         g_keyframeRequestCount = 0;
 
         // Without active surface, sendFrame drops safely
         gfx.sendFrame(QByteArray("frame0"), true);
         QCOMPARE(g_keyframeRequestCount.load(), 0);
+        QCOMPARE(gfx.m_frameQueue.size(), size_t(0));
+
+        // Enable ready state to verify deduplication without spawning submission thread
+        gfx.m_gfxReady = true;
+        gfx.m_outputSuppressed = false;
+        gfx.sendFrame(QByteArray("AAAA"), false);
+        gfx.sendFrame(QByteArray("AAAA"), false); // back-to-back duplicate dropped
+        QCOMPARE(gfx.m_frameQueue.size(), size_t(1));
+
+        gfx.sendFrame(QByteArray("AAAA"), true);  // keyframe flag differs -> kept
+        gfx.sendFrame(QByteArray("BBBB"), false); // content differs -> kept
+        QCOMPARE(gfx.m_frameQueue.size(), size_t(3));
+
+        // Verify hasInFlightCapacity prunes only expired front entries, preserving recent ones
+        {
+            std::lock_guard<std::mutex> lock(gfx.m_pendingFramesMutex);
+            const auto now = std::chrono::steady_clock::now();
+            for (uint32_t i = 0; i < 16; ++i) {
+                gfx.m_pendingFrames.insert(i);
+                const auto ts = (i < 2) ? (now - std::chrono::milliseconds(500)) : now;
+                gfx.m_pendingFrameTimestamps.push_back({i, ts});
+            }
+        }
+        QVERIFY(gfx.hasInFlightCapacity());
+        {
+            std::lock_guard<std::mutex> lock(gfx.m_pendingFramesMutex);
+            QCOMPARE(gfx.m_pendingFrames.size(), qsizetype(14));
+            QVERIFY(!gfx.m_pendingFrames.contains(0));
+            QVERIFY(!gfx.m_pendingFrames.contains(1));
+            QVERIFY(gfx.m_pendingFrames.contains(2));
+        }
 
         // purgeStaleFrames always requests a keyframe
         gfx.purgeStaleFrames();
         QCOMPARE(g_keyframeRequestCount.load(), 1);
+    }
+
+    void testCursorManagerCacheAndEviction()
+    {
+        rdpSettings* settings = freerdp_settings_new(0);
+        QVERIFY(settings != nullptr);
+        QVERIFY(freerdp_settings_set_uint32(settings, FreeRDP_PointerCacheSize, 2));
+        QVERIFY(freerdp_settings_set_uint32(settings, FreeRDP_LargePointerFlag, 0));
+
+        rdpPointerUpdate pointerUpdate{};
+        pointerUpdate.PointerNew = mockPointerNew;
+        pointerUpdate.PointerCached = mockPointerCached;
+        pointerUpdate.PointerSystem = mockPointerSystem;
+
+        rdpUpdate update{};
+        update.pointer = &pointerUpdate;
+
+        rdpContext ctx{};
+        ctx.settings = settings;
+        ctx.update = &update;
+
+        freerdp_peer peer{};
+        peer.context = &ctx;
+
+        g_mockPointerCounters = MockPointerCounters{};
+
+        QImage cursorA(8, 8, QImage::Format_ARGB32);
+        cursorA.fill(Qt::transparent);
+        cursorA.setPixelColor(1, 1, QColor(255, 0, 0, 255));
+
+        QImage cursorB(8, 8, QImage::Format_ARGB32);
+        cursorB.fill(Qt::transparent);
+        cursorB.setPixelColor(2, 2, QColor(0, 255, 0, 255));
+
+        QImage cursorC(8, 8, QImage::Format_ARGB32);
+        cursorC.fill(Qt::transparent);
+        cursorC.setPixelColor(3, 3, QColor(0, 0, 255, 255));
+
+        RdpCursorManager mgr;
+        mgr.updateCursorShape(&peer, cursorA, QPoint(1, 1));
+        QCOMPARE(g_mockPointerCounters.newCalls, 1);
+        QCOMPARE(g_mockPointerCounters.lastCacheIndex, 0u);
+
+        // Identical immediately repeated cursor short-circuits before calling PointerCached
+        mgr.updateCursorShape(&peer, cursorA, QPoint(1, 1));
+        QCOMPARE(g_mockPointerCounters.newCalls, 1);
+        QCOMPARE(g_mockPointerCounters.cachedCalls, 0);
+
+        mgr.updateCursorShape(&peer, cursorB, QPoint(2, 2));
+        QCOMPARE(g_mockPointerCounters.newCalls, 2);
+        QCOMPARE(g_mockPointerCounters.lastCacheIndex, 1u);
+
+        // Raw-key fast-path hit back to cursorA (id 0)
+        mgr.updateCursorShape(&peer, cursorA, QPoint(1, 1));
+        QCOMPARE(g_mockPointerCounters.cachedCalls, 1);
+        QCOMPARE(g_mockPointerCounters.lastCacheIndex, 0u);
+
+        // Switch to cursorB, then feed a detached copy of cursorA (new cacheKey, same contentHash)
+        mgr.updateCursorShape(&peer, cursorB, QPoint(2, 2));
+        QCOMPARE(g_mockPointerCounters.cachedCalls, 2);
+        QImage cursorACopy = cursorA.copy();
+        QVERIFY(cursorACopy.cacheKey() != cursorA.cacheKey());
+        mgr.updateCursorShape(&peer, cursorACopy, QPoint(1, 1));
+        QCOMPARE(g_mockPointerCounters.cachedCalls, 3);
+        QCOMPARE(g_mockPointerCounters.lastCacheIndex, 0u);
+
+        // Cache capacity is 2: inserting cursorC should evict LRU (cursorB = id 1)
+        mgr.updateCursorShape(&peer, cursorC, QPoint(3, 3));
+        QCOMPARE(g_mockPointerCounters.newCalls, 3);
+        QCOMPARE(g_mockPointerCounters.lastCacheIndex, 1u);
+        QCOMPARE(mgr.m_cursorCache.size(), qsizetype(2));
+        QCOMPARE(mgr.m_hashToCacheIds.size(), qsizetype(2));
+
+        mgr.reset();
+        QCOMPARE(mgr.m_cursorCache.size(), qsizetype(0));
+        QCOMPARE(mgr.m_hashToCacheIds.size(), qsizetype(0));
+        QCOMPARE(mgr.m_rawKeyToCacheId.size(), qsizetype(0));
+
+        freerdp_settings_free(settings);
+    }
+
+    void testRdpsndHeapFormatsFree()
+    {
+        AUDIO_FORMAT* formats = audio_formats_new(2);
+        QVERIFY(formats != nullptr);
+        formats[0].wFormatTag = WAVE_FORMAT_PCM;
+        formats[0].nChannels = 2;
+        formats[0].nSamplesPerSec = 48000;
+        formats[0].wBitsPerSample = 16;
+
+        RdpsndServerContext* snd = rdpsnd_server_context_new(nullptr);
+        if (snd) {
+            snd->server_formats = formats;
+            snd->num_server_formats = 2;
+            snd->src_format = &formats[0];
+            rdpsnd_server_context_free(snd);
+        } else {
+            audio_formats_free(formats, 2);
+        }
     }
 };
 

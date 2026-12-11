@@ -22,6 +22,7 @@
 #include <freerdp/crypto/certificate.h>
 #include <freerdp/crypto/privatekey.h>
 #include <freerdp/codec/color.h>
+#include <freerdp/codec/audio.h>
 #include <openssl/crypto.h>
 #include <winpr/thread.h>
 #include <winpr/wtsapi.h>
@@ -147,13 +148,22 @@ void RdpServer::cleanupRdpsnd()
         m_rdpsndContext = nullptr;
     }
     if (sndToFree) {
-        if (sndToFree->Close) {
-            sndToFree->Close(sndToFree);
-        }
+        // Do not call Close() here: during peer disconnect it attempts to write a Close PDU
+        // on a torn-down channel, and FreeRDP's Stop()+free already shuts down the worker thread.
         if (sndToFree->Stop) {
             sndToFree->Stop(sndToFree);
         }
         rdpsnd_server_context_free(sndToFree);
+    }
+}
+
+void RdpServer::maybeEmitClientActivity()
+{
+    const uint64_t nowMs = GetTickCount64();
+    uint64_t lastMs = m_lastActivityEmitMs.load(std::memory_order_relaxed);
+    if ((lastMs == 0 || (nowMs >= lastMs && nowMs - lastMs >= 100)) &&
+        m_lastActivityEmitMs.compare_exchange_strong(lastMs, nowMs, std::memory_order_relaxed)) {
+        emit clientActivity();
     }
 }
 
@@ -567,7 +577,7 @@ DWORD WINAPI RdpServer::peerThread(LPVOID param)
 
     freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_GfxH264, TRUE);
-    freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxAVC444, FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicTimeZone, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_SupportMonitorLayoutPdu, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, TRUE);
@@ -943,12 +953,16 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
         server->m_lastLeftSample = 0;
         server->m_lastRightSample = 0;
         server->m_audioDroppedPrevious = false;
-        RdpsndServerContext* rdpsnd = rdpsnd_server_context_new(ctx->vcm);
+        AUDIO_FORMAT* serverFormats = audio_formats_new(2);
+        RdpsndServerContext* rdpsnd = serverFormats ? rdpsnd_server_context_new(ctx->vcm) : nullptr;
         if (rdpsnd) {
+            serverFormats[0] = server->m_pcmFormats[0];
+            serverFormats[1] = server->m_pcmFormats[1];
             rdpsnd->data = server;
-            rdpsnd->server_formats = server->m_pcmFormats;
+            // rdpsnd_server_context_free() calls free(context->server_formats), so this must be heap-allocated.
+            rdpsnd->server_formats = serverFormats;
             rdpsnd->num_server_formats = 2;
-            rdpsnd->src_format = &server->m_pcmFormats[0];
+            rdpsnd->src_format = &serverFormats[0];
             rdpsnd->latency = 20;
             rdpsnd->Activated = rdpsnd_activated;
             rdpsnd->ConfirmBlock = rdpsnd_confirm_block;
@@ -961,6 +975,8 @@ BOOL RdpServer::peerActivate(freerdp_peer* peer)
                 qWarning() << "Failed to initialize rdpsnd channel";
                 rdpsnd_server_context_free(rdpsnd);
             }
+        } else if (serverFormats) {
+            audio_formats_free(serverFormats, 2);
         }
     }
 
@@ -1153,7 +1169,7 @@ BOOL RdpServer::peerMouseEvent(rdpInput* input, UINT16 flags, UINT16 x, UINT16 y
     RdpServer* server = ctx ? ctx->server : static_cast<RdpServer*>(input->param1);
     if (!server || !server->m_running.load() || server->m_peerStopRequested.load()) return TRUE;
 
-    emit server->clientActivity();
+    server->maybeEmitClientActivity();
 
     if (flags & (PTR_FLAGS_WHEEL | PTR_FLAGS_HWHEEL)) {
         int16_t rawDelta = RdpServer::decodeWheelDelta(flags);
@@ -1190,7 +1206,7 @@ BOOL RdpServer::peerRelMouseEvent(rdpInput* input, UINT16 flags, INT16 xDelta, I
     RdpServer* server = ctx ? ctx->server : static_cast<RdpServer*>(input->param1);
     if (!server || !server->m_running.load() || server->m_peerStopRequested.load()) return TRUE;
 
-    emit server->clientActivity();
+    server->maybeEmitClientActivity();
 
     if (xDelta != 0 || yDelta != 0) {
         emit server->pointerMotion(static_cast<double>(xDelta), static_cast<double>(yDelta));
@@ -1208,7 +1224,7 @@ BOOL RdpServer::peerExtendedMouseEvent(rdpInput* input, UINT16 flags, UINT16 x, 
     RdpServer* server = ctx ? ctx->server : static_cast<RdpServer*>(input->param1);
     if (!server || !server->m_running.load() || server->m_peerStopRequested.load()) return TRUE;
 
-    emit server->clientActivity();
+    server->maybeEmitClientActivity();
 
     if ((flags & PTR_FLAGS_MOVE) || (flags & (PTR_XFLAGS_BUTTON1 | PTR_XFLAGS_BUTTON2))) {
         emit server->pointerMotionAbsolute(static_cast<double>(x), static_cast<double>(y));
@@ -1231,7 +1247,7 @@ BOOL RdpServer::peerKeyboardEvent(rdpInput* input, UINT16 flags, UINT8 code)
     RdpServer* server = ctx ? ctx->server : static_cast<RdpServer*>(input->param1);
     if (!server || !server->m_running.load() || server->m_peerStopRequested.load()) return TRUE;
 
-    emit server->clientActivity();
+    server->maybeEmitClientActivity();
 
     auto virtualCode = GetVirtualKeyCodeFromVirtualScanCode(flags & KBD_FLAGS_EXTENDED ? code | KBDEXT : code, 4);
     virtualCode = flags & KBD_FLAGS_EXTENDED ? virtualCode | KBDEXT : virtualCode;
@@ -1260,7 +1276,7 @@ BOOL RdpServer::peerUnicodeKeyboardEvent(rdpInput* input, UINT16 flags, UINT16 c
     RdpServer* server = ctx ? ctx->server : static_cast<RdpServer*>(input->param1);
     if (!server || !server->m_running.load() || server->m_peerStopRequested.load()) return TRUE;
 
-    emit server->clientActivity();
+    server->maybeEmitClientActivity();
 
     uint32_t codepoint = 0;
     if (code >= 0xD800 && code <= 0xDBFF) {
@@ -1481,10 +1497,14 @@ void RdpServer::rdpsnd_activated(RdpsndServerContext* context)
         qInfo() << "Selecting audio format index:" << selectedIndex << "with sample rate:" << selectedRate;
 
         context->latency = 20;
-        if (selectedRate == 44100) {
-            context->src_format = &server->m_pcmFormats[1];
+        if (context->server_formats && context->num_server_formats >= 2) {
+            context->src_format = (selectedRate == 44100)
+                ? &context->server_formats[1]
+                : &context->server_formats[0];
         } else {
-            context->src_format = &server->m_pcmFormats[0];
+            context->src_format = (selectedRate == 44100)
+                ? &server->m_pcmFormats[1]
+                : &server->m_pcmFormats[0];
         }
 
         context->SelectFormat(context, static_cast<UINT16>(selectedIndex));

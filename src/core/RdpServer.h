@@ -115,6 +115,7 @@ private:
     void cleanupRdpsnd();
     void releasePressedKeys();
     void refreshEncodingEnvOverrides();
+    void maybeEmitClientActivity();
 
     QString m_samFilePath;
     freerdp_listener* m_listener{nullptr};
@@ -153,6 +154,7 @@ public:
     std::atomic<int> m_currentQuality{95};
     std::atomic<int> m_envQualityOverride{-1};
     std::atomic<int64_t> m_smoothedRttMs{-1};
+    std::atomic<uint64_t> m_lastActivityEmitMs{0};
 
     QSet<quint32> m_pressedKeys;
     QMutex m_pressedKeysMutex;
